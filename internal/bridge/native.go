@@ -458,6 +458,13 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 		var ds []string
 		for _, d := range r.GetResponse().GetDirectives() {
 			ds = append(ds, d.GetType()+":"+d.GetName())
+			if d.GetType() == "client_action" && d.GetName() == "audio_play" {
+				if p != nil {
+					markExternalMediaInactive(p.ctx)
+				} else {
+					markExternalMediaInactive(nil)
+				}
+			}
 		}
 
 		slog.Info("native_cloud_shape", "matched", p != nil, "directives", ds, "cards", len(r.GetResponse().GetCards()), "voice_text_bytes", len(r.GetVoiceResponse().GetOutputSpeech().GetText()))

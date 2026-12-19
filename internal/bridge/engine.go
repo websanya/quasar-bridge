@@ -153,6 +153,13 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 		}
 		result.Answer = answer
 		return result, err
+	case "external_media":
+		answer, err := handleExternalMedia(ctx, text)
+		if !e.dialogue().Current(ctx, ticket) {
+			return result, context.Canceled
+		}
+		result.Answer = answer
+		return result, err
 	case "music":
 		if e.Music == nil {
 			return result, errors.New("music playback is unavailable")
@@ -327,6 +334,9 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 	}
 	if controller, ok := e.AirPlay.(AirPlayMediaController); ok && airPlayMediaCommand(text) != "" && controller.Active(ctx) {
 		return RouteDecision{Route: "airplay", Source: "airplay_media"}
+	}
+	if externalMediaMatches(ctx, text) {
+		return RouteDecision{Route: "external_media", Source: "external_media"}
 	}
 	if e.Playback != nil && playback.Command(text) != "" && e.Playback.Active(ctx) {
 		return RouteDecision{Route: "playback", Source: "playback"}
