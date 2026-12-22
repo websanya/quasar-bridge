@@ -17,6 +17,7 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/skrashevich/quasar-bridge/internal/sound"
+	"github.com/skrashevich/quasar-bridge/internal/wire"
 )
 
 const vinsTestText = "включи мещеру в эпл музыке"
@@ -474,5 +475,331 @@ func TestLegacyVinsEarlyServerActionReplayedOnYandexRoute(t *testing.T) {
 	}
 	if !gotASR || !gotReplay {
 		t.Fatalf("asr_forwarded=%v cloud_replayed=%v", gotASR, gotReplay)
+	}
+}
+
+func TestMarshalVinsContinueCancelEnvelope(t *testing.T) {
+	var env struct {
+		Event struct {
+			Header  map[string]any `json:"header"`
+			Payload map[string]any `json:"payload"`
+		} `json:"event"`
+	}
+
+	b, err := marshalVinsContinue("req-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.Event.Header["refMessageId"] != "req-1" || env.Event.Payload["requestMessageId"] != "req-1" {
+		t.Fatalf("continue = %+v", env.Event)
+	}
+
+	env = struct {
+		Event struct {
+			Header  map[string]any `json:"header"`
+			Payload map[string]any `json:"payload"`
+		} `json:"event"`
+	}{}
+	b, err = marshalVinsCancel("req-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.Event.Header["refMessageId"] != "req-2" || env.Event.Payload["reason"] != "local_execution" {
+		t.Fatalf("cancel = %+v", env.Event)
+	}
+	if le, ok := env.Event.Payload["local_execution"].(map[string]any); !ok || len(le) != 0 {
+		t.Fatalf("local_execution = %#v", env.Event.Payload["local_execution"])
+	}
+}
+
+func TestLegacyVinsHoldsStreamingDeferredAndTimingsUntilLocalReply(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	up := make(chan []byte, 16)
+	down := make(chan []byte, 16)
+	release := make(chan struct{})
+	n := NewNative(ctx,
+		func(_ context.Context, _ websocket.MessageType, b []byte) error { up <- b; return nil },
+		func(_ context.Context, _ websocket.MessageType, b []byte) error { down <- b; return nil },
+		vinsTestResolver{release: release, route: "music", answer: "Включаю Мещеру."})
+	defer n.Close()
+
+	const requestID = "midi-stream-1"
+	if err := n.Client(ctx, websocket.MessageBinary, ptbfVoiceInputFrame(requestID)); err != nil {
+		t.Fatal(err)
+	}
+	<-up
+
+	// Speaker sends its own VINS ContinueRequest with header refMessageId only;
+	// Native.Client must intercept and hold it instead of leaking it upstream.
+	speakerCont, _ := json.Marshal(map[string]any{
+		"event": map[string]any{
+			"header":  map[string]any{"namespace": "System", "name": "ContinueRequest", "messageId": "cont-1", "refMessageId": requestID},
+			"payload": map[string]any{},
+		},
+	})
+	if err := n.Client(ctx, websocket.MessageText, speakerCont); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case leaked := <-up:
+		t.Fatalf("speaker ContinueRequest leaked upstream before routing: %s", leaked)
+	default:
+	}
+
+	asr := vinsDirective("ASR", "Result", "asr-s1", requestID, 0, map[string]any{
+		"endOfUtt":     true,
+		"responseCode": "OK",
+		"recognition":  []any{map[string]any{"normalized": vinsTestText}},
+	})
+	if err := n.Server(ctx, websocket.MessageText, asr); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-down; !bytes.Equal(got, asr) {
+		t.Fatalf("unexpected frame instead of ASR: %s", got)
+	}
+
+	// Simulate exact live Midi sequence: VinsResponse -> 2x DeferredAliceResponse -> TtsSpeak -> Timings -> StreamControl.
+	cloudVins := vinsDirective("Vins", "VinsResponse", "vins-m1", requestID, 0, map[string]any{
+		"header":   map[string]any{"request_id": "app-req-1"},
+		"response": map[string]any{"is_streaming": true, "directives": []any{map[string]any{"type": "client_action", "name": "tts_play_placeholder"}}},
+	})
+	deferred1 := vinsDirective("Vins", "DeferredAliceResponse", "def-1", requestID, 0, map[string]any{
+		"RequestId": "app-req-1", "ResponsePartialNum": 1, "IsLast": false,
+		"BaseResponse": map[string]any{"Text": "Включаю Яндекс Музыку"},
+	})
+	// Second deferred chunk correlates only by RequestId (empty refMessageId).
+	deferred2 := vinsDirective("Vins", "DeferredAliceResponse", "def-2", "", 0, map[string]any{
+		"request_id": "app-req-1", "response_partial_num": 2, "is_last": true,
+		"base_response": map[string]any{"text": "Готово", "directives": []any{map[string]any{"type": "client_action", "name": "audio_play"}}},
+	})
+	cloudSpeak := vinsDirective("TTS", "Speak", "tts-m1", requestID, 55, map[string]any{"format": "Opus"})
+	// Timings referencing TTS.Speak's messageId.
+	cloudTimings := vinsDirective("TTS", "Timings", "tim-1", "tts-m1", 55, map[string]any{})
+	cloudClose, _ := json.Marshal(map[string]any{"streamcontrol": map[string]any{"messageId": "tts-m1", "streamId": 55, "action": 0, "reason": 0}})
+
+	for _, f := range [][]byte{cloudVins, deferred1, deferred2, cloudSpeak, cloudTimings, cloudClose} {
+		if err := n.Server(ctx, websocket.MessageText, f); err != nil {
+			t.Fatalf("Server(%s) failed: %v", wire.Decode(f, wire.ServerToClient).Kind(), err)
+		}
+	}
+	select {
+	case leaked := <-down:
+		t.Fatalf("cloud streaming frame leaked to speaker while tonearm was resolving: %s", leaked)
+	default:
+	}
+
+	close(release)
+
+	_ = waitVinsEnvelope(t, ctx, up, "event", "Vins", "CancelRequest")
+	respEv := waitVinsEnvelope(t, ctx, down, "directive", "Vins", "VinsResponse")
+	respDir, _ := respEv["directive"].(map[string]any)
+	respHeader, _ := respDir["header"].(map[string]any)
+	if respHeader["refMessageId"] != requestID {
+		t.Fatalf("VinsResponse refMessageId=%v, want %s", respHeader["refMessageId"], requestID)
+	}
+	respPayload, _ := respDir["payload"].(map[string]any)
+	voiceResp, _ := respPayload["voice_response"].(map[string]any)
+	if outSpeech, _ := voiceResp["output_speech"].(map[string]any); outSpeech["text"] != "Включаю Мещеру." {
+		t.Fatalf("output_speech=%v, want local answer", outSpeech)
+	}
+
+	// Late cloud frames arriving after local resolution (correlated only by
+	// request_id or learned cloud TTS messageId) must still resolve to p and
+	// be dropped instead of leaking to maind.
+	lateDeferred := vinsDirective("Vins", "DeferredAliceResponse", "def-late", "", 0, map[string]any{
+		"request_id": "app-req-1", "response_partial_num": 3, "is_last": true,
+		"base_response": map[string]any{"text": "поздний облачный чанк"},
+	})
+	lateTimings := vinsDirective("TTS", "Timings", "tim-late", "tts-m1", 55, map[string]any{})
+	for _, f := range [][]byte{lateDeferred, lateTimings} {
+		if err := n.Server(ctx, websocket.MessageText, f); err != nil {
+			t.Fatalf("late Server frame failed: %v", err)
+		}
+	}
+	select {
+	case leaked := <-down:
+		t.Fatalf("late cloud frame leaked downstream after local resolution: %s", leaked)
+	default:
+	}
+}
+
+func TestLegacyVinsMalformedDeferredFailsClosedInHoldCloud(t *testing.T) {
+	ctx, cancelReq := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelReq()
+	n := NewNative(ctx,
+		func(context.Context, websocket.MessageType, []byte) error { return nil },
+		func(context.Context, websocket.MessageType, []byte) error { return nil },
+		vinsTestResolver{release: make(chan struct{}), route: "llm"})
+	defer n.Close()
+	if err := n.Client(ctx, websocket.MessageBinary, ptbfVoiceInputFrame("req-malformed")); err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte(`{"directive":{"header":{"namespace":"Vins","name":"DeferredAliceResponse","messageId":"m-bad","refMessageId":"req-malformed"},"payload":{"base_response":{"directives":"not-an-array"}}}}`)
+	f := wire.Decode(raw, wire.ServerToClient)
+	held, err := n.holdCloud(f, websocket.MessageText, raw)
+	if !held || err == nil {
+		t.Fatalf("holdCloud = %v, %v; want held=true and fail-closed error", held, err)
+	}
+}
+
+func TestLegacyVinsClientApprovalForwardsLateSpeakerContinueOnYandexRoute(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	up := make(chan []byte, 16)
+	down := make(chan []byte, 16)
+	release := make(chan struct{})
+	n := NewNative(ctx,
+		func(_ context.Context, _ websocket.MessageType, b []byte) error { up <- b; return nil },
+		func(_ context.Context, _ websocket.MessageType, b []byte) error { down <- b; return nil },
+		vinsTestResolver{release: release, route: "yandex"})
+	defer n.Close()
+
+	// Build a PTBF VoiceInput that already has wait_client_approval = true from maind.
+	const requestID = "midi-approval-1"
+	gatedInput, err := wire.EnableApproval(wire.Decode(ptbfVoiceInputFrame(requestID), wire.ClientToServer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Client(ctx, websocket.MessageBinary, gatedInput); err != nil {
+		t.Fatal(err)
+	}
+	<-up
+
+	asr := vinsDirective("ASR", "Result", "asr-a1", requestID, 0, map[string]any{
+		"endOfUtt":     true,
+		"responseCode": "OK",
+		"recognition":  []any{map[string]any{"normalized": vinsTestText}},
+	})
+	if err := n.Server(ctx, websocket.MessageText, asr); err != nil {
+		t.Fatal(err)
+	}
+	<-down
+
+	close(release)
+
+	// Wait briefly: bridge must NOT fabricate a ContinueRequest before maind approves.
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case fabricated := <-up:
+		t.Fatalf("bridge fabricated ContinueRequest when clientApproval was true: %s", fabricated)
+	default:
+	}
+
+	// Now maind sends its own ContinueRequest; bridge must forward it verbatim.
+	speakerCont := []byte(`{"event":{"header":{"namespace":"System","name":"ContinueRequest","messageId":"cont-late","refMessageId":"` + requestID + `"},"payload":{}}}`)
+	if err := n.Client(ctx, websocket.MessageText, speakerCont); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case forwarded := <-up:
+		if !bytes.Equal(forwarded, speakerCont) {
+			t.Fatalf("forwarded=%s, want verbatim %s", forwarded, speakerCont)
+		}
+	case <-ctx.Done():
+		t.Fatal("speaker ContinueRequest was not forwarded upstream")
+	}
+}
+
+func TestLegacyVinsYandexRouteReplaysStreamingSequenceInOrder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	up := make(chan []byte, 16)
+	down := make(chan []byte, 16)
+	release := make(chan struct{})
+	n := NewNative(ctx,
+		func(_ context.Context, _ websocket.MessageType, b []byte) error { up <- b; return nil },
+		func(_ context.Context, _ websocket.MessageType, b []byte) error { down <- b; return nil },
+		vinsTestResolver{release: release, route: "yandex"})
+	defer n.Close()
+
+	const requestID = "midi-replay-seq-1"
+	if err := n.Client(ctx, websocket.MessageBinary, ptbfVoiceInputFrame(requestID)); err != nil {
+		t.Fatal(err)
+	}
+	<-up
+
+	asr := vinsDirective("ASR", "Result", "asr-r1", requestID, 0, map[string]any{
+		"endOfUtt":     true,
+		"responseCode": "OK",
+		"recognition":  []any{map[string]any{"normalized": vinsTestText}},
+	})
+	if err := n.Server(ctx, websocket.MessageText, asr); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-down; !bytes.Equal(got, asr) {
+		t.Fatalf("expected ASR passthrough, got %s", got)
+	}
+
+	cloudClose, _ := json.Marshal(map[string]any{"streamcontrol": map[string]any{"messageId": "tts-r1", "streamId": 66, "action": 0, "reason": 0}})
+	seq := [][]byte{
+		vinsDirective("Vins", "VinsResponse", "vins-r1", requestID, 0, map[string]any{
+			"header":   map[string]any{"request_id": "app-r1"},
+			"response": map[string]any{"is_streaming": true, "directives": []any{map[string]any{"type": "client_action", "name": "tts_play_placeholder"}}},
+		}),
+		vinsDirective("Vins", "DeferredAliceResponse", "def-r1", "", 0, map[string]any{
+			"request_id": "app-r1", "response_partial_num": 1, "is_last": true,
+			"base_response": map[string]any{"text": "Облачный ответ"},
+		}),
+		vinsDirective("TTS", "Speak", "tts-r1", requestID, 66, map[string]any{"format": "Opus"}),
+		vinsDirective("TTS", "Timings", "tim-r1", "tts-r1", 66, map[string]any{}),
+		append(binary.BigEndian.AppendUint32(nil, 66), []byte("opus-chunk")...),
+		cloudClose,
+	}
+	for _, f := range seq {
+		kind := websocket.MessageText
+		if len(f) > 0 && f[0] != '{' {
+			kind = websocket.MessageBinary
+		}
+		if err := n.Server(ctx, kind, f); err != nil {
+			t.Fatalf("Server failed: %v", err)
+		}
+	}
+	select {
+	case leaked := <-down:
+		t.Fatalf("held cloud frame leaked before resolution: %s", leaked)
+	default:
+	}
+
+	close(release)
+	_ = waitVinsEnvelope(t, ctx, up, "event", "Vins", "ContinueRequest")
+
+	for i, want := range seq {
+		select {
+		case got := <-down:
+			if !bytes.Equal(got, want) {
+				t.Fatalf("replay frame %d mismatch: got %x want %x", i, got, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("missing replayed frame %d", i)
+		}
+	}
+}
+
+func TestHoldCloudDeferredCancelResponseExecutorDirective(t *testing.T) {
+	ctx, cancelReq := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelReq()
+	n := NewNative(ctx,
+		func(context.Context, websocket.MessageType, []byte) error { return nil },
+		func(context.Context, websocket.MessageType, []byte) error { return nil },
+		vinsTestResolver{release: make(chan struct{}), route: "llm"})
+	defer n.Close()
+	if err := n.Client(ctx, websocket.MessageBinary, ptbfVoiceInputFrame("req-1")); err != nil {
+		t.Fatal(err)
+	}
+
+	frame := wire.Decode(
+		[]byte(`{"directive":{"header":{"namespace":"Vins","name":"DeferredAliceResponse","messageId":"m1","refMessageId":"req-1"},"payload":{"cancel_response":{"directives":[{"type":"executor_action","name":"run_shell"}]}}}}`),
+		wire.ServerToClient,
+	)
+	held, err := n.holdCloud(frame, websocket.MessageText, frame.Raw)
+	if !held || err == nil {
+		t.Fatalf("holdCloud = %v, %v; want held=true and executor error", held, err)
 	}
 }

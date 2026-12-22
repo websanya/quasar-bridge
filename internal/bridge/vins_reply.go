@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"cmp"
 	"encoding/json/v2"
 
 	"github.com/coder/websocket"
@@ -22,9 +23,10 @@ func marshalVinsContinue(requestMessageID string) ([]byte, error) {
 	return json.Marshal(map[string]any{
 		"event": map[string]any{
 			"header": map[string]any{
-				"namespace": "Vins",
-				"name":      "ContinueRequest",
-				"messageId": newID(),
+				"namespace":    "Vins",
+				"name":         "ContinueRequest",
+				"messageId":    newID(),
+				"refMessageId": requestMessageID,
 			},
 			"payload": map[string]any{
 				"requestMessageId": requestMessageID,
@@ -37,13 +39,15 @@ func marshalVinsCancel(requestMessageID string) ([]byte, error) {
 	return json.Marshal(map[string]any{
 		"event": map[string]any{
 			"header": map[string]any{
-				"namespace": "Vins",
-				"name":      "CancelRequest",
-				"messageId": newID(),
+				"namespace":    "Vins",
+				"name":         "CancelRequest",
+				"messageId":    newID(),
+				"refMessageId": requestMessageID,
 			},
 			"payload": map[string]any{
 				"requestMessageId": requestMessageID,
 				"reason":           "local_execution",
+				"local_execution":  map[string]any{},
 			},
 		},
 	})
@@ -92,8 +96,7 @@ func (n *Native) replyVinsJSON(p *nativeRequest, text, voice, speech string) err
 		dm := map[string]any{
 			"type":     d.GetType(),
 			"name":     d.GetName(),
-			"sub_name": d.GetName(),
-			"payload":  map[string]any{},
+			"sub_name": cmp.Or(d.GetAnalyticsType(), d.GetName()),
 		}
 		if d.GetAnalyticsType() != "" {
 			dm["analytics_type"] = d.GetAnalyticsType()
@@ -101,8 +104,13 @@ func (n *Native) replyVinsJSON(p *nativeRequest, text, voice, speech string) err
 		if d.GetIsLedSilent() {
 			dm["is_led_silent"] = true
 		}
-		if d.GetPayload() != nil {
+		switch {
+		case d.GetPayload() != nil:
 			dm["payload"] = d.GetPayload().AsMap()
+		case len(d.GetPayloadRaw()) > 0:
+			dm["payload_raw"] = d.GetPayloadRaw()
+		default:
+			dm["payload"] = map[string]any{}
 		}
 		directives = append(directives, dm)
 	}

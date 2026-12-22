@@ -2,6 +2,7 @@ package wire
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"strings"
 
@@ -14,12 +15,23 @@ import (
 	header "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/common/event_header"
 	continuation "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/continue_request"
 	eventexception "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/event_exception"
+	serverready "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/server_request_ready"
 	stream "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/stream_control"
 	tts "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/tts_speak"
+	ttstimings "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/events/tts_timings"
 	client "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/client"
 	server "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/server"
+	streaming "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/streaming"
 	"google.golang.org/protobuf/proto"
 )
+
+// invalidVinsDirective is the fail-closed marker attached whenever a VINS
+// payload that can carry directives cannot be trusted: holdCloud rejects any
+// directive it does not recognize as executor-safe, so an unparseable payload
+// aborts rather than silently passing.
+func invalidVinsDirective() *directives.TDirective {
+	return &directives.TDirective{Type: "unparseable_payload", Name: "unparseable_payload"}
+}
 
 // populateLegacyClient mirrors a recognized legacy Alice input (VoiceInput,
 // TextInput, SpeechInput) or control event (ContinueRequest, CancelRequest)
@@ -147,39 +159,34 @@ func decodeVinsStreamControl(data []byte, sc *vinsStreamControl) Frame {
 	}
 }
 
+// vinsRequestRef extracts the target request id from a ContinueRequest or
+// CancelRequest payload across camelCase, snake_case and PascalCase shapes.
+type vinsRequestRef struct {
+	RequestMessageID       string `json:"requestMessageId"`
+	RequestMessageIDSnake  string `json:"request_message_id"`
+	RequestMessageIDPascal string `json:"RequestMessageId"`
+}
+
 func decodeVinsEvent(data []byte, ev *vinsHeadered) Frame {
 	h := ev.Header
 	eh := &header.TEventHeader{MessageId: h.MessageID, RefMessageId: h.RefMessageID, StreamId: h.StreamID}
 	generic := Frame{Raw: data, VinsJSON: true, VinsKind: vinsKindName(h.Namespace, h.Name)}
-	switch {
-	case h.Namespace == "Vins" && h.Name == "ContinueRequest":
-		var p struct {
-			RequestMessageID string `json:"requestMessageId"`
+	switch h.Name {
+	case "ContinueRequest", "CancelRequest":
+		var p vinsRequestRef
+		_ = json.Unmarshal(ev.Payload, &p)
+		requestID := cmp.Or(p.RequestMessageID, p.RequestMessageIDSnake, p.RequestMessageIDPascal, h.RefMessageID)
+		if requestID == "" {
+			return generic
 		}
-		if json.Unmarshal(ev.Payload, &p) == nil && p.RequestMessageID != "" {
-			return Frame{
-				Raw:      data,
-				VinsJSON: true,
-				Client: &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{
-					Header: eh,
-					Event:  &client.TClientMessage_TEvent_ContinueRequest{ContinueRequest: &continuation.TContinueRequest{RequestMessageId: p.RequestMessageID}},
-				}}},
-			}
+		te := &client.TClientMessage_TEvent{Header: eh}
+		switch h.Name {
+		case "ContinueRequest":
+			te.Event = &client.TClientMessage_TEvent_ContinueRequest{ContinueRequest: &continuation.TContinueRequest{RequestMessageId: requestID}}
+		case "CancelRequest":
+			te.Event = &client.TClientMessage_TEvent_CancelRequest{CancelRequest: &cancellation.TCancelRequest{RequestMessageId: requestID}}
 		}
-	case h.Namespace == "Vins" && h.Name == "CancelRequest":
-		var p struct {
-			RequestMessageID string `json:"requestMessageId"`
-		}
-		if json.Unmarshal(ev.Payload, &p) == nil && p.RequestMessageID != "" {
-			return Frame{
-				Raw:      data,
-				VinsJSON: true,
-				Client: &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{
-					Header: eh,
-					Event:  &client.TClientMessage_TEvent_CancelRequest{CancelRequest: &cancellation.TCancelRequest{RequestMessageId: p.RequestMessageID}},
-				}}},
-			}
-		}
+		return Frame{Raw: data, VinsJSON: true, Client: &client.TClientMessage{Message: &client.TClientMessage_Event{Event: te}}}
 	}
 	return generic
 }
@@ -212,6 +219,24 @@ func decodeVinsDirective(data []byte, dir *vinsHeadered) Frame {
 			Raw:      data,
 			VinsJSON: true,
 			Server:   &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{Header: eh, Event: &server.TServerMessage_TEvent_TtsSpeak{TtsSpeak: &tts.TTtsSpeak{Format: format}}}}},
+		}
+	case (h.Namespace == "TTS" && h.Name == "Timings") || h.Name == "TtsTimings":
+		return Frame{
+			Raw:      data,
+			VinsJSON: true,
+			Server:   &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{Header: eh, Event: &server.TServerMessage_TEvent_TtsTimings{TtsTimings: new(ttstimings.TTtsTimings)}}}},
+		}
+	case h.Name == "ServerRequestReady":
+		return Frame{
+			Raw:      data,
+			VinsJSON: true,
+			Server:   &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{Header: eh, Event: &server.TServerMessage_TEvent_ServerRequestReady{ServerRequestReady: new(serverready.TServerRequestReady)}}}},
+		}
+	case h.Name == "DeferredAliceResponse":
+		return Frame{
+			Raw:      data,
+			VinsJSON: true,
+			Server:   &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{Header: eh, Event: &server.TServerMessage_TEvent_DeferredAliceResponse{DeferredAliceResponse: decodeVinsDeferredResponsePayload(dir.Payload)}}}},
 		}
 	case h.Namespace == "System" && h.Name == "EventException":
 		return Frame{
@@ -259,63 +284,297 @@ func decodeAsrPayload(payload json.RawMessage) *asr.TAsrResult {
 	return result
 }
 
-type vinsResponsePayload struct {
-	VoiceResponse struct {
-		OutputSpeech struct {
-			Text string `json:"text"`
-		} `json:"output_speech"`
-		ShouldListen     *bool `json:"should_listen"`
-		HasVoiceResponse *bool `json:"has_voice_response"`
-	} `json:"voice_response"`
-	Response struct {
-		Cards []struct {
+// decodeVinsResponsePayload decodes a VinsResponse payload. It fails closed:
+// if the outer object, response object, or directives list cannot be parsed,
+// the response carries invalidVinsDirective() so holdCloud rejects it. header
+// and voice_response are parsed best-effort so unrelated field type quirks
+// (string sequence_number, non-bool should_listen) do not trip false alarms
+// when directives parsed cleanly.
+func decodeVinsResponsePayload(payload json.RawMessage) *response.TAliceResponseProto {
+	isNull := func(b json.RawMessage) bool { return len(b) == 0 || bytes.Equal(b, []byte("null")) }
+	var root map[string]json.RawMessage
+	if json.Unmarshal(payload, &root) != nil {
+		return &response.TAliceResponseProto{
+			Response: &response.TAliceResponseProto_TResponse{
+				Directives: []*directives.TDirective{invalidVinsDirective()},
+			},
+		}
+	}
+	resp := &response.TAliceResponseProto{}
+	if raw, ok := root["header"]; ok && !isNull(raw) {
+		var hdr map[string]json.RawMessage
+		if json.Unmarshal(raw, &hdr) == nil {
+			str := func(key string) string {
+				var s string
+				if b, ok := hdr[key]; ok && json.Unmarshal(b, &s) == nil {
+					return s
+				}
+				return ""
+			}
+			rid, rsid, did := str("request_id"), str("response_id"), str("dialog_id")
+			if rid != "" || rsid != "" || did != "" {
+				resp.Header = &response.TAliceResponseProto_THeader{
+					RequestId:  new(rid),
+					ResponseId: new(rsid),
+					DialogId:   new(did),
+				}
+			}
+		}
+	}
+	if raw, ok := root["voice_response"]; ok && !isNull(raw) {
+		var vr map[string]json.RawMessage
+		if json.Unmarshal(raw, &vr) == nil {
+			vrpb := &response.TAliceResponseProto_TVoiceResponse{}
+			if osRaw, ok := vr["output_speech"]; ok && !isNull(osRaw) {
+				var os struct {
+					Text string `json:"text"`
+				}
+				if json.Unmarshal(osRaw, &os) == nil && os.Text != "" {
+					vrpb.OutputSpeech = &response.TAliceResponseProto_TVoiceResponse_TOutputSpeech{Text: new(os.Text)}
+				}
+			}
+			if b, ok := vr["should_listen"]; ok {
+				var v bool
+				if json.Unmarshal(b, &v) == nil {
+					vrpb.ShouldListen = v
+				}
+			}
+			if b, ok := vr["has_voice_response"]; ok {
+				var v bool
+				if json.Unmarshal(b, &v) == nil {
+					vrpb.HasVoiceResponse = v
+				}
+			}
+			resp.VoiceResponse = vrpb
+		}
+	}
+	raw, ok := root["response"]
+	if !ok || isNull(raw) {
+		return resp
+	}
+	var rm map[string]json.RawMessage
+	if json.Unmarshal(raw, &rm) != nil {
+		return &response.TAliceResponseProto{
+			Response: &response.TAliceResponseProto_TResponse{
+				Directives: []*directives.TDirective{invalidVinsDirective()},
+			},
+		}
+	}
+	var cards []*response.TAliceResponseProto_TResponse_TCard
+	if b, ok := rm["cards"]; ok && !isNull(b) {
+		var cs []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
-		} `json:"cards"`
-		Card struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"card"`
-		IsStreaming bool `json:"is_streaming"`
-		Directives  []struct {
+		}
+		if json.Unmarshal(b, &cs) == nil {
+			for _, c := range cs {
+				cards = append(cards, &response.TAliceResponseProto_TResponse_TCard{Type: c.Type, Text: new(c.Text)})
+			}
+		}
+	}
+	if len(cards) == 0 {
+		if b, ok := rm["card"]; ok && !isNull(b) {
+			var c struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			}
+			if json.Unmarshal(b, &c) == nil && c.Text != "" {
+				cards = append(cards, &response.TAliceResponseProto_TResponse_TCard{Type: c.Type, Text: new(c.Text)})
+			}
+		}
+	}
+	isStreaming := false
+	if b, ok := rm["is_streaming"]; ok {
+		_ = json.Unmarshal(b, &isStreaming)
+	}
+	var dirs []*directives.TDirective
+	if b, ok := rm["directives"]; ok && !isNull(b) {
+		var ds []struct {
 			Type          string `json:"type"`
 			Name          string `json:"name"`
 			AnalyticsType string `json:"analytics_type"`
-		} `json:"directives"`
-	} `json:"response"`
+			SubName       string `json:"sub_name"`
+		}
+		if json.Unmarshal(b, &ds) != nil {
+			dirs = append(dirs, invalidVinsDirective())
+		} else {
+			for _, d := range ds {
+				dirs = append(dirs, &directives.TDirective{Type: d.Type, Name: d.Name, AnalyticsType: cmp.Or(d.AnalyticsType, d.SubName)})
+			}
+		}
+	}
+	if len(cards) > 0 || len(dirs) > 0 || isStreaming {
+		resp.Response = &response.TAliceResponseProto_TResponse{Cards: cards, Directives: dirs, IsStreaming: isStreaming}
+	}
+	return resp
 }
 
-func decodeVinsResponsePayload(payload json.RawMessage) *response.TAliceResponseProto {
-	var p vinsResponsePayload
-	if json.Unmarshal(payload, &p) != nil {
-		return &response.TAliceResponseProto{}
-	}
-	resp := &response.TAliceResponseProto{}
-	vr := &response.TAliceResponseProto_TVoiceResponse{}
-	if text := p.VoiceResponse.OutputSpeech.Text; text != "" {
-		vr.OutputSpeech = &response.TAliceResponseProto_TVoiceResponse_TOutputSpeech{Text: new(text)}
-	}
-	if p.VoiceResponse.ShouldListen != nil {
-		vr.ShouldListen = *p.VoiceResponse.ShouldListen
-	}
-	if p.VoiceResponse.HasVoiceResponse != nil {
-		vr.HasVoiceResponse = *p.VoiceResponse.HasVoiceResponse
-	}
-	resp.VoiceResponse = vr
-	var cards []*response.TAliceResponseProto_TResponse_TCard
-	if len(p.Response.Cards) > 0 {
-		for _, c := range p.Response.Cards {
-			cards = append(cards, &response.TAliceResponseProto_TResponse_TCard{Type: c.Type, Text: new(c.Text)})
+type vinsDeferredDirective struct {
+	Type          string `json:"type"`
+	Name          string `json:"name"`
+	AnalyticsType string `json:"analytics_type"`
+	SubName       string `json:"sub_name"`
+}
+
+// decodeVinsDeferredResponsePayload decodes a DeferredAliceResponse directive
+// payload (streaming chunks). It never returns nil and fails closed: any
+// unparseable outer object, branch object, or directives slice attaches
+// invalidVinsDirective(), and the union of directives across all present
+// base/cancel branches (snake_case and PascalCase) is stored on the active
+// oneof branch so no directive can be hidden.
+func decodeVinsDeferredResponsePayload(payload json.RawMessage) *streaming.TDeferedAliceResponseProto {
+	isNull := func(b json.RawMessage) bool { return len(b) == 0 || bytes.Equal(b, []byte("null")) }
+	var root map[string]json.RawMessage
+	if json.Unmarshal(payload, &root) != nil {
+		return &streaming.TDeferedAliceResponseProto{
+			TDeferredResponse: &streaming.TDeferedAliceResponseProto_BaseResponse{
+				BaseResponse: &streaming.TDeferedAliceResponseProto_TBaseResponse{
+					Directives: []*directives.TDirective{invalidVinsDirective()},
+				},
+			},
 		}
-	} else if p.Response.Card.Text != "" {
-		cards = append(cards, &response.TAliceResponseProto_TResponse_TCard{Type: p.Response.Card.Type, Text: new(p.Response.Card.Text)})
 	}
-	var dirs []*directives.TDirective
-	for _, d := range p.Response.Directives {
-		dirs = append(dirs, &directives.TDirective{Type: d.Type, Name: d.Name, AnalyticsType: d.AnalyticsType})
+	resp := &streaming.TDeferedAliceResponseProto{}
+	strVal := func(keys ...string) string {
+		for _, k := range keys {
+			if b, ok := root[k]; ok {
+				var s string
+				if json.Unmarshal(b, &s) == nil && s != "" {
+					return s
+				}
+			}
+		}
+		return ""
 	}
-	if len(cards) > 0 || len(dirs) > 0 {
-		resp.Response = &response.TAliceResponseProto_TResponse{Cards: cards, Directives: dirs}
+	numVal := func(keys ...string) uint32 {
+		for _, k := range keys {
+			if b, ok := root[k]; ok {
+				var u uint32
+				if json.Unmarshal(b, &u) == nil {
+					return u
+				}
+			}
+		}
+		return 0
+	}
+	boolVal := func(keys ...string) bool {
+		for _, k := range keys {
+			if b, ok := root[k]; ok {
+				var v bool
+				if json.Unmarshal(b, &v) == nil {
+					return v
+				}
+			}
+		}
+		return false
+	}
+	resp.RequestId = strVal("request_id", "RequestId")
+	resp.ResponsePartialNum = numVal("response_partial_num", "ResponsePartialNum")
+	resp.IsLast = boolVal("is_last", "IsLast")
+
+	type branchFields struct {
+		text         *string
+		shouldListen *bool
+		cancel       *bool
+		dirs         []*directives.TDirective
+	}
+	parseBranch := func(raw json.RawMessage) branchFields {
+		bf := branchFields{}
+		var bm map[string]json.RawMessage
+		if json.Unmarshal(raw, &bm) != nil {
+			bf.dirs = []*directives.TDirective{invalidVinsDirective()}
+			return bf
+		}
+		getStr := func(m map[string]json.RawMessage, keys ...string) *string {
+			for _, k := range keys {
+				if b, ok := m[k]; ok {
+					var s string
+					if json.Unmarshal(b, &s) == nil {
+						return &s
+					}
+				}
+			}
+			return nil
+		}
+		getBool := func(m map[string]json.RawMessage, keys ...string) *bool {
+			for _, k := range keys {
+				if b, ok := m[k]; ok {
+					var v bool
+					if json.Unmarshal(b, &v) == nil {
+						return &v
+					}
+				}
+			}
+			return nil
+		}
+		bf.text = getStr(bm, "text", "Text")
+		bf.shouldListen = getBool(bm, "should_listen", "ShouldListen")
+		bf.cancel = getBool(bm, "cancel", "Cancel")
+		for _, key := range []string{"directives", "Directives"} {
+			b, ok := bm[key]
+			if !ok || isNull(b) {
+				continue
+			}
+			var ds []vinsDeferredDirective
+			if json.Unmarshal(b, &ds) != nil {
+				bf.dirs = append(bf.dirs, invalidVinsDirective())
+				continue
+			}
+			for _, d := range ds {
+				bf.dirs = append(bf.dirs, &directives.TDirective{
+					Type:          d.Type,
+					Name:          d.Name,
+					AnalyticsType: cmp.Or(d.AnalyticsType, d.SubName),
+				})
+			}
+		}
+		return bf
+	}
+	var base, cancelB branchFields
+	baseSeen, cancelSeen := false, false
+	for _, key := range []string{"base_response", "BaseResponse"} {
+		if raw, ok := root[key]; ok && !isNull(raw) {
+			baseSeen = true
+			bf := parseBranch(raw)
+			if base.text == nil {
+				base.text = bf.text
+			}
+			if base.shouldListen == nil {
+				base.shouldListen = bf.shouldListen
+			}
+			base.dirs = append(base.dirs, bf.dirs...)
+		}
+	}
+	for _, key := range []string{"cancel_response", "CancelResponse"} {
+		if raw, ok := root[key]; ok && !isNull(raw) {
+			cancelSeen = true
+			bf := parseBranch(raw)
+			if cancelB.cancel == nil {
+				cancelB.cancel = bf.cancel
+			}
+			cancelB.dirs = append(cancelB.dirs, bf.dirs...)
+		}
+	}
+	if baseSeen || cancelSeen {
+		union := append(append([]*directives.TDirective{}, base.dirs...), cancelB.dirs...)
+		if cancelSeen {
+			cr := &streaming.TDeferedAliceResponseProto_TCancelResponse{}
+			if cancelB.cancel != nil {
+				cr.Cancel = *cancelB.cancel
+			}
+			cr.Directives = union
+			resp.TDeferredResponse = &streaming.TDeferedAliceResponseProto_CancelResponse{CancelResponse: cr}
+		} else {
+			br := &streaming.TDeferedAliceResponseProto_TBaseResponse{}
+			if base.text != nil {
+				br.Text = base.text
+			}
+			if base.shouldListen != nil {
+				br.ShouldListen = *base.shouldListen
+			}
+			br.Directives = union
+			resp.TDeferredResponse = &streaming.TDeferedAliceResponseProto_BaseResponse{BaseResponse: br}
+		}
 	}
 	return resp
 }
@@ -326,6 +585,8 @@ func vinsKindName(namespace, name string) string {
 		return "SpotterValidation"
 	case namespace == "TTS" && name == "Generate":
 		return "TtsGenerate"
+	case (namespace == "TTS" && name == "Timings") || name == "TtsTimings":
+		return "TtsTimings"
 	}
 	return name
 }

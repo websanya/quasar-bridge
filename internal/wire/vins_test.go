@@ -363,3 +363,172 @@ func TestLegacyPTBFControlEventsMirrorClient(t *testing.T) {
 		t.Fatalf("legacy round trip changed: %x vs %x", out, raw)
 	}
 }
+
+func vinsDirectiveEnvelope(ns, name, payload string) []byte {
+	return []byte(`{"directive":{"header":{"namespace":"` + ns + `","name":"` + name + `","messageId":"mid-1","refMessageId":"ref-1"},"payload":` + payload + `}}`)
+}
+
+func vinsEventEnvelope(ns, name, payload string) []byte {
+	return []byte(`{"event":{"header":{"namespace":"` + ns + `","name":"` + name + `","messageId":"mid-1","refMessageId":"ref-1"},"payload":` + payload + `}}`)
+}
+
+func TestDecodeVinsDeferredAliceResponseSnakeCase(t *testing.T) {
+	payload := `{
+		"request_id": "req-1",
+		"response_partial_num": 2,
+		"is_last": false,
+		"base_response": {
+			"text": "chunk text",
+			"should_listen": true,
+			"directives": [
+				{"type": "client_action", "name": "show_animation", "sub_name": "happy"}
+			]
+		}
+	}`
+	data := vinsDirectiveEnvelope("Vins", "DeferredAliceResponse", payload)
+	f := Decode(data, ServerToClient)
+	if f.Kind() != "DeferredAliceResponse" {
+		t.Fatalf("kind=%q, want DeferredAliceResponse", f.Kind())
+	}
+	resp := f.Server.GetEvent().GetDeferredAliceResponse()
+	if resp == nil {
+		t.Fatal("DeferredAliceResponse directive did not decode to a server event")
+	}
+	if resp.GetRequestId() != "req-1" || resp.GetResponsePartialNum() != 2 || resp.GetIsLast() {
+		t.Fatalf("got id=%q num=%d last=%v", resp.GetRequestId(), resp.GetResponsePartialNum(), resp.GetIsLast())
+	}
+	br := resp.GetBaseResponse()
+	if br == nil || br.GetText() != "chunk text" || !br.GetShouldListen() {
+		t.Fatalf("BaseResponse = %+v", br)
+	}
+	dirs := br.GetDirectives()
+	if len(dirs) != 1 || dirs[0].GetAnalyticsType() != "happy" {
+		t.Fatalf("directives = %+v", dirs)
+	}
+}
+
+func TestDecodeVinsDeferredAliceResponsePascalCase(t *testing.T) {
+	payload := `{
+		"RequestId": "req-2",
+		"ResponsePartialNum": 3,
+		"IsLast": true,
+		"BaseResponse": {
+			"Text": "pascal chunk",
+			"ShouldListen": false,
+			"Directives": [
+				{"type": "server_action", "name": "stop_anim", "analytics_type": "anim_stop"}
+			]
+		}
+	}`
+	data := vinsDirectiveEnvelope("Uniproxy", "DeferredAliceResponse", payload)
+	f := Decode(data, ServerToClient)
+	resp := f.Server.GetEvent().GetDeferredAliceResponse()
+	if resp == nil || resp.GetRequestId() != "req-2" || resp.GetResponsePartialNum() != 3 || !resp.GetIsLast() {
+		t.Fatalf("resp = %+v", resp)
+	}
+	br := resp.GetBaseResponse()
+	if br == nil || br.GetText() != "pascal chunk" {
+		t.Fatalf("BaseResponse = %+v", br)
+	}
+	dirs := br.GetDirectives()
+	if len(dirs) != 1 || dirs[0].GetAnalyticsType() != "anim_stop" {
+		t.Fatalf("directives = %+v", dirs)
+	}
+}
+
+func TestDecodeVinsDeferredAliceResponseCancelAndFailClosed(t *testing.T) {
+	data := vinsDirectiveEnvelope("Vins", "DeferredAliceResponse",
+		`{"request_id":"req-3","cancel_response":{"cancel":true,"directives":[{"type":"server_action","name":"stop","analytics_type":"s"}]}}`)
+	f := Decode(data, ServerToClient)
+	resp := f.Server.GetEvent().GetDeferredAliceResponse()
+	if resp == nil || resp.GetBaseResponse() != nil {
+		t.Fatalf("resp = %+v", resp)
+	}
+	cr := resp.GetCancelResponse()
+	if cr == nil || !cr.GetCancel() || len(cr.GetDirectives()) != 1 || cr.GetDirectives()[0].GetAnalyticsType() != "s" {
+		t.Fatalf("CancelResponse = %+v", cr)
+	}
+
+	data = vinsDirectiveEnvelope("Vins", "DeferredAliceResponse", `{"base_response":"bad-type"}`)
+	f = Decode(data, ServerToClient)
+	malformed := f.Server.GetEvent().GetDeferredAliceResponse()
+	if malformed == nil {
+		t.Fatal("malformed DeferredAliceResponse must still decode to a non-nil message")
+	}
+	if dirs := malformed.GetBaseResponse().GetDirectives(); len(dirs) != 1 || dirs[0].GetType() != "unparseable_payload" {
+		t.Fatalf("malformed DeferredAliceResponse must attach unparseable_payload marker: %+v", dirs)
+	}
+}
+
+func TestVinsDeferredResponseDualBaseAndCancelUnion(t *testing.T) {
+	resp := decodeVinsDeferredResponsePayload(json.RawMessage(`{"request_id":"app-req-1","base_response":{"text":"привет","directives":[{"type":"executor_action","name":"exec-1"},{"type":"client_action","name":"tts_play_placeholder"}]},"cancel_response":{"cancel":true,"directives":[{"type":"client_action","name":"cancel-only"}]}}`))
+	if resp.GetRequestId() != "app-req-1" {
+		t.Fatalf("RequestId = %q, want app-req-1", resp.GetRequestId())
+	}
+	got := map[string]bool{}
+	for _, d := range resp.GetCancelResponse().GetDirectives() {
+		got[d.GetType()+":"+d.GetName()] = true
+	}
+	for _, want := range []string{"executor_action:exec-1", "client_action:tts_play_placeholder", "client_action:cancel-only"} {
+		if !got[want] {
+			t.Fatalf("union missing %s; got %+v", want, resp.GetCancelResponse().GetDirectives())
+		}
+	}
+}
+
+func TestVinsDeferredResponseBadDirectivesSliceFailsClosed(t *testing.T) {
+	resp := decodeVinsDeferredResponsePayload(json.RawMessage(`{"base_response":{"directives":"not-an-array"}}`))
+	dirs := resp.GetBaseResponse().GetDirectives()
+	if len(dirs) != 1 || dirs[0].GetType() != "unparseable_payload" {
+		t.Fatalf("directives = %+v, want unparseable_payload marker", dirs)
+	}
+}
+
+func TestDecodeVinsTtsTimingsAndServerRequestReady(t *testing.T) {
+	for _, c := range []struct{ ns, name string }{
+		{"TTS", "Timings"},
+		{"Uniproxy", "TtsTimings"},
+	} {
+		data := vinsDirectiveEnvelope(c.ns, c.name, `{}`)
+		f := Decode(data, ServerToClient)
+		if f.Kind() != "TtsTimings" || f.Server.GetEvent().GetTtsTimings() == nil {
+			t.Errorf("%s/%s: got kind=%q", c.ns, c.name, f.Kind())
+		}
+	}
+	data := vinsDirectiveEnvelope("Uniproxy", "ServerRequestReady", `{}`)
+	f := Decode(data, ServerToClient)
+	if f.Kind() != "ServerRequestReady" || f.Server.GetEvent().GetServerRequestReady() == nil {
+		t.Errorf("ServerRequestReady: got kind=%q", f.Kind())
+	}
+}
+
+func TestDecodeVinsContinueCancelAnyNamespace(t *testing.T) {
+	data := vinsEventEnvelope("Spotter", "ContinueRequest", `{"request_message_id":"req-42"}`)
+	f := Decode(data, ClientToServer)
+	if cont := f.Client.GetEvent().GetContinueRequest(); cont == nil || cont.GetRequestMessageId() != "req-42" {
+		t.Fatalf("ContinueRequest = %+v", cont)
+	}
+
+	data = vinsEventEnvelope("Dialog", "CancelRequest", `{}`)
+	f = Decode(data, ClientToServer)
+	if cancel := f.Client.GetEvent().GetCancelRequest(); cancel == nil || cancel.GetRequestMessageId() != "ref-1" {
+		t.Fatalf("CancelRequest = %+v", cancel)
+	}
+}
+
+func TestDecodeVinsResponseIsStreamingAndSubName(t *testing.T) {
+	data := vinsDirectiveEnvelope("Vins", "VinsResponse", `{"response":{"is_streaming":true}}`)
+	f := Decode(data, ServerToClient)
+	r := f.Server.GetEvent().GetAliceResponse().GetResponse()
+	if r == nil || !r.GetIsStreaming() {
+		t.Fatalf("Response = %+v, want IsStreaming true", r)
+	}
+
+	data = vinsDirectiveEnvelope("Vins", "VinsResponse",
+		`{"response":{"directives":[{"type":"client_action","name":"play_sound","sub_name":"chime"}]}}`)
+	f = Decode(data, ServerToClient)
+	dirs := f.Server.GetEvent().GetAliceResponse().GetResponse().GetDirectives()
+	if len(dirs) != 1 || dirs[0].GetAnalyticsType() != "chime" {
+		t.Fatalf("directives = %+v", dirs)
+	}
+}

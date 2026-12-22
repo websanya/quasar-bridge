@@ -75,9 +75,11 @@ type nativeRequest struct {
 	started, canceled, local, cloud bool
 	outputPending                   bool
 	cloudFrames                     []cloudFrame
+	cloudMsgIDs                     map[string]bool
 	cloudBytes                      int
 	continuation                    []byte
 	continuationKind                websocket.MessageType
+	clientApproval                  bool
 	legacyVins                      bool
 	ttsID                           string
 	progressTTS                     string
@@ -203,6 +205,7 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 		p.input = append([]byte{}, data...)
 		p.inputKind = k
 		p.gated = !p.isText || n.GateText
+		p.clientApproval = req.GetRequest().GetUniproxyOptions().GetWaitClientApproval()
 		p.legacyVins = isLegacyVinsFrame(f)
 
 		slog.Info("native_request_shape", "request", requestTag(id), "text_bytes", len(p.text), "event_type", req.GetRequest().GetEvent().GetType().String(), "stream", e.GetHeader().GetStreamId(), "unknown_request_bytes", len(req.ProtoReflect().GetUnknown()), "payload_bytes", len(req.GetRequest().GetEvent().GetPayloadRaw()))
@@ -460,7 +463,7 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 		delete(n.streams, uint32(e.GetHeader().GetStreamId()))
 		delete(n.blocked, uint32(e.GetHeader().GetStreamId()))
 	}
-	p, isTTS := n.findLocked(e.GetHeader())
+	p, isTTS := n.findEventLocked(f.Kind(), e)
 	if r := e.GetAliceResponse(); r != nil {
 		var ds []string
 		for _, d := range r.GetResponse().GetDirectives() {
@@ -547,6 +550,7 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 			n.blocked[stream] = p
 		}
 	}
+	p.rememberCloudEventLocked(e)
 	if p.local || p.canceled {
 		n.mu.Unlock()
 		return nil
@@ -750,6 +754,10 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				switch {
 				case p.continuation != nil:
 					err = n.up(p.ctx, contKind, p.continuation)
+				case p.clientApproval:
+					// The speaker originally requested wait_client_approval itself; wait for
+					// its own ContinueRequest (forwarded directly once p.cloud is true)
+					// rather than fabricating one before spotter validation succeeds.
 				case p.legacyVins:
 					control, merr := marshalVinsContinue(p.id)
 					if merr != nil {
