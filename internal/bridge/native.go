@@ -484,6 +484,13 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 		return n.down(ctx, k, data)
 	}
 	if isTTS {
+		// Legacy Midi (factory-7) VoiceServiceState::handleTtsTimings aborts with
+		// SIGABRT when TTS.Generate omits the 'time' field on BOS/first-word
+		// timings, so drop TtsTimings frames for legacy VINS speakers.
+		if p.legacyVins && e.GetTtsTimings() != nil {
+			n.mu.Unlock()
+			return nil
+		}
 		if p.canceled {
 			if e.GetTtsSpeak() != nil {
 				n.blocked[uint32(e.GetHeader().GetStreamId())] = p

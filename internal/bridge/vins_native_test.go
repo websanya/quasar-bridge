@@ -815,3 +815,116 @@ func TestHoldCloudDeferredCancelResponseExecutorDirective(t *testing.T) {
 		t.Fatalf("holdCloud = %v, %v; want held=true and executor error", held, err)
 	}
 }
+
+func TestLegacyVinsLocalReplyDropsTtsTimingsButForwardsSpeakAudioAndControl(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	up := make(chan []byte, 16)
+	down := make(chan []byte, 16)
+	release := make(chan struct{})
+	n := NewNative(ctx,
+		func(_ context.Context, _ websocket.MessageType, b []byte) error { up <- b; return nil },
+		func(_ context.Context, _ websocket.MessageType, b []byte) error { down <- b; return nil },
+		vinsTestResolver{release: release, route: "llm", answer: "Готово"})
+	defer n.Close()
+
+	const requestID = "midi-timings-1"
+	if err := n.Client(ctx, websocket.MessageBinary, ptbfVoiceInputFrame(requestID)); err != nil {
+		t.Fatal(err)
+	}
+	<-up
+
+	asr := vinsDirective("ASR", "Result", "asr-t1", requestID, 0, map[string]any{
+		"endOfUtt":     true,
+		"responseCode": "OK",
+		"recognition":  []any{map[string]any{"normalized": vinsTestText}},
+	})
+	if err := n.Server(ctx, websocket.MessageText, asr); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-down; !bytes.Equal(got, asr) {
+		t.Fatalf("expected ASR passthrough, got %s", got)
+	}
+
+	close(release)
+
+	_ = waitVinsEnvelope(t, ctx, up, "event", "System", "CancelRequest")
+	respEv := waitVinsEnvelope(t, ctx, down, "directive", "Vins", "VinsResponse")
+	respHeader, _ := respEv["directive"].(map[string]any)["header"].(map[string]any)
+	if respHeader["refMessageId"] != requestID {
+		t.Fatalf("VinsResponse refMessageId=%v, want %s", respHeader["refMessageId"], requestID)
+	}
+
+	genEv := waitVinsEnvelope(t, ctx, up, "event", "TTS", "Generate")
+	genHeader, _ := genEv["event"].(map[string]any)["header"].(map[string]any)
+	ttsID, _ := genHeader["messageId"].(string)
+	if ttsID == "" {
+		t.Fatal("TTS.Generate without messageId")
+	}
+
+	// Simulate the cloud TTS answers for the local TTS.Generate: a BOS/first-word
+	// Timings frame without the 'time' field that aborts legacy Midi factory-7,
+	// then Speak, binary Opus audio and the closing StreamControl.
+	const streamID = 77
+	timings := vinsDirective("TTS", "Timings", "tim-t1", ttsID, streamID, map[string]any{})
+	speak := vinsDirective("TTS", "Speak", "spk-t1", ttsID, streamID, map[string]any{"format": "audio/opus"})
+	opusFrame := append(binary.BigEndian.AppendUint32(nil, streamID), []byte("local-opus-chunk")...)
+	control, _ := json.Marshal(map[string]any{"streamcontrol": map[string]any{"messageId": ttsID, "streamId": streamID, "action": 0, "reason": 0}})
+
+	for _, f := range []struct {
+		kind websocket.MessageType
+		data []byte
+	}{
+		{websocket.MessageText, timings},
+		{websocket.MessageText, speak},
+		{websocket.MessageBinary, opusFrame},
+		{websocket.MessageText, control},
+	} {
+		if err := n.Server(ctx, f.kind, f.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var gotSpeak, gotOpus, gotControl bool
+	for !gotControl {
+		select {
+		case b := <-down:
+			if bytes.Equal(b, opusFrame) {
+				gotOpus = true
+				continue
+			}
+			var ev map[string]any
+			if err := json.Unmarshal(b, &ev); err != nil {
+				t.Fatalf("unexpected downstream frame: %s", b)
+			}
+			if dir, _ := ev["directive"].(map[string]any); dir != nil {
+				h, _ := dir["header"].(map[string]any)
+				ns, _ := h["namespace"].(string)
+				name, _ := h["name"].(string)
+				switch {
+				case ns == "TTS" && name == "Timings":
+					t.Fatalf("TtsTimings leaked downstream to legacy speaker: %s", b)
+				case ns == "TTS" && name == "Speak":
+					gotSpeak = true
+					if h["refMessageId"] != requestID {
+						t.Fatalf("TTS.Speak refMessageId=%v, want %s", h["refMessageId"], requestID)
+					}
+				}
+			}
+			if sc, _ := ev["streamcontrol"].(map[string]any); sc != nil {
+				gotControl = true
+				if sc["messageId"] != requestID {
+					t.Fatalf("StreamControl messageId=%v, want %s", sc["messageId"], requestID)
+				}
+				if sc["streamId"] != float64(streamID) {
+					t.Fatalf("StreamControl streamId=%v, want %d", sc["streamId"], streamID)
+				}
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out draining downstream frames")
+		}
+	}
+	if !gotSpeak || !gotOpus {
+		t.Fatalf("speak_forwarded=%v opus_forwarded=%v; want both true", gotSpeak, gotOpus)
+	}
+}
