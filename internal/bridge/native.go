@@ -65,6 +65,7 @@ type nativeRequest struct {
 	ttsStarted                      bool
 	gated                           bool
 	input                           []byte
+	inputKind                       websocket.MessageType
 	id                              string
 	request                         *request.TAliceRequestProto
 	text                            string
@@ -76,6 +77,8 @@ type nativeRequest struct {
 	cloudFrames                     []cloudFrame
 	cloudBytes                      int
 	continuation                    []byte
+	continuationKind                websocket.MessageType
+	legacyVins                      bool
 	ttsID                           string
 	progressTTS                     string
 	markedTTS                       bool // <speaker> can produce chained Opus streams.
@@ -198,7 +201,9 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 		p.header = proto.Clone(e.GetHeader()).(*header.TEventHeader)
 		p.isText = f.Kind() == "TextInput"
 		p.input = append([]byte{}, data...)
+		p.inputKind = k
 		p.gated = !p.isText || n.GateText
+		p.legacyVins = isLegacyVinsFrame(f)
 
 		slog.Info("native_request_shape", "request", requestTag(id), "text_bytes", len(p.text), "event_type", req.GetRequest().GetEvent().GetType().String(), "stream", e.GetHeader().GetStreamId(), "unknown_request_bytes", len(req.ProtoReflect().GetUnknown()), "payload_bytes", len(req.GetRequest().GetEvent().GetPayloadRaw()))
 		n.mu.Lock()
@@ -278,6 +283,7 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 				return nil
 			}
 			p.continuation = append([]byte{}, data...)
+			p.continuationKind = k
 			n.mu.Unlock()
 			n.maybeResolve(p)
 			return nil
@@ -288,6 +294,7 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 		n.mu.Lock()
 		p := n.requests[c.GetRequestMessageId()]
 		ttsID := ""
+		legacy := p != nil && p.legacyVins
 		if p != nil {
 			p.canceled = true
 			p.cancel()
@@ -297,7 +304,7 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 		}
 		n.mu.Unlock()
 		if ttsID != "" {
-			_ = n.sendCancel(ctx, ttsID)
+			_ = n.sendCancelMode(ctx, ttsID, legacy)
 		}
 	}
 	return n.up(ctx, k, data)
@@ -338,7 +345,7 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byte) error {
 	f := wire.Decode(data, wire.ServerToClient)
 	if f.Server == nil {
-		if len(data) >= 4 {
+		if k == websocket.MessageBinary && len(data) >= 4 {
 			n.mu.Lock()
 			p := n.streams[binary.BigEndian.Uint32(data)]
 			drop := n.blocked[binary.BigEndian.Uint32(data)] != nil || (p != nil && p.canceled)
@@ -396,7 +403,7 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 				}
 				if p.audioIsProgress && sc.GetClose().GetReason() == 0 {
 					if tail := p.audio.flushPending(0, 0); len(tail) > 0 {
-						if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, p.audioStream), tail...)); err != nil {
+						if err := n.down(ctx, websocket.MessageBinary, append(binary.BigEndian.AppendUint32(nil, p.audioStream), tail...)); err != nil {
 							n.mu.Unlock()
 							return err
 						}
@@ -410,7 +417,7 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 					return nil
 				}
 				end := p.audio.finish()
-				if err := n.down(ctx, k, append(binary.BigEndian.AppendUint32(nil, p.audioStream), end...)); err != nil {
+				if err := n.down(ctx, websocket.MessageBinary, append(binary.BigEndian.AppendUint32(nil, p.audioStream), end...)); err != nil {
 					n.mu.Unlock()
 					return err
 				}
@@ -575,7 +582,7 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 					n.discardSound(p)
 					result.Answer = "Сейчас не получилось получить ответ локальной модели."
 				}
-				_ = n.sendCancel(p.ctx, p.id)
+				_ = n.sendCancelMode(p.ctx, p.id, p.legacyVins)
 				if err := n.reply(p, result); err != nil {
 					slog.Warn("native_reply_failed", "request", requestTag(p.id))
 				}
@@ -668,7 +675,7 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 				decision := routed.Decide(p.ctx, text)
 				slog.Info("native_route_decision", "request", requestTag(p.id), "route", decision.Route, "source", decision.Source)
 				stop := func() {}
-				if decision.Route != "yandex" && n.ProgressAfter > 0 {
+				if decision.Route != "yandex" && n.ProgressAfter > 0 && !p.legacyVins {
 					p.listenOnStreamStart = true
 					stop = n.progress(p)
 				}
@@ -734,19 +741,34 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 			p.local = false
 			p.cloud = true
 			frames := n.takeCloudLocked(p, false)
+			contKind := p.continuationKind
+			if contKind == 0 {
+				contKind = websocket.MessageBinary
+			}
 			var err error
 			if p.gated {
-				control := p.continuation
-				if control == nil {
-					control, err = n.makeContinue(p)
-				}
-				if err == nil {
-					err = n.up(p.ctx, websocket.MessageBinary, control)
+				switch {
+				case p.continuation != nil:
+					err = n.up(p.ctx, contKind, p.continuation)
+				case p.legacyVins:
+					control, merr := marshalVinsContinue(p.id)
+					if merr != nil {
+						err = merr
+					} else {
+						err = n.up(p.ctx, websocket.MessageText, control)
+					}
+				default:
+					control, merr := n.makeContinue(p)
+					if merr != nil {
+						err = merr
+					} else {
+						err = n.up(p.ctx, websocket.MessageBinary, control)
+					}
 				}
 			} else {
-				err = n.up(p.ctx, websocket.MessageBinary, p.input)
+				err = n.up(p.ctx, cmp.Or(p.inputKind, websocket.MessageBinary), p.input)
 				if err == nil && p.continuation != nil {
-					err = n.up(p.ctx, websocket.MessageBinary, p.continuation)
+					err = n.up(p.ctx, contKind, p.continuation)
 				}
 			}
 			n.mu.Unlock()
@@ -771,7 +793,7 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 		n.serverMu.Unlock()
 		slog.Info("native_route", "request", requestTag(p.id), "route", result.Route)
 		if p.gated && !p.streaming {
-			if err := n.sendCancel(p.ctx, p.id); err != nil {
+			if err := n.sendCancelMode(p.ctx, p.id, p.legacyVins); err != nil {
 				return
 			}
 		}
@@ -782,6 +804,16 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 	})
 }
 func (n *Native) sendCancel(ctx context.Context, id string) error {
+	return n.sendCancelMode(ctx, id, false)
+}
+func (n *Native) sendCancelMode(ctx context.Context, id string, legacyVins bool) error {
+	if legacyVins {
+		b, err := marshalVinsCancel(id)
+		if err != nil {
+			return err
+		}
+		return n.up(ctx, websocket.MessageText, b)
+	}
 	m := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{Header: &header.TEventHeader{MessageId: newID()}, Event: &client.TClientMessage_TEvent_CancelRequest{CancelRequest: &cancellation.TCancelRequest{RequestMessageId: id, Reason: &cancellation.TCancelRequest_LocalExecution{LocalExecution: &cancellation.TCancelRequest_TReasonLocalExecution{}}}}}}}
 	b, err := (wire.Frame{Client: m, Prefix: []byte("AAPI")}).Marshal()
 	if err != nil {
@@ -799,6 +831,9 @@ func (n *Native) reply(p *nativeRequest, result Resolution) error {
 	}
 	if p.streaming {
 		return n.finishDeferred(p, text, voice, speech)
+	}
+	if p.legacyVins {
+		return n.replyVinsJSON(p, text, voice, speech)
 	}
 	requestID := p.request.GetHeader().GetRequestId()
 	if requestID == "" {
@@ -840,6 +875,13 @@ func (n *Native) synthesize(p *nativeRequest, text string) error {
 		n.mu.Lock()
 		p.markedTTS = true
 		n.mu.Unlock()
+	}
+	if p.legacyVins {
+		b, err := marshalVinsTTSGenerate(p.ttsID, text)
+		if err != nil {
+			return err
+		}
+		return n.up(p.ctx, websocket.MessageText, b)
 	}
 	t := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{Header: &header.TEventHeader{MessageId: p.ttsID}, Event: &client.TClientMessage_TEvent_TtsGenerate{TtsGenerate: &tts.TTtsGenerate{Text: new(text), Lang: new("ru-RU"), Format: new("audio/opus")}}}}}
 	b, err := (wire.Frame{Client: t, Prefix: []byte("AAPI")}).Marshal()
@@ -898,5 +940,5 @@ func (n *Native) discardStale(p *nativeRequest) {
 	p.cancel()
 	n.takeCloudLocked(p, true)
 	n.mu.Unlock()
-	_ = n.sendCancel(n.ctx, p.id)
+	_ = n.sendCancelMode(n.ctx, p.id, p.legacyVins)
 }

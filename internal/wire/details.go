@@ -31,6 +31,9 @@ func (f Frame) Details() any {
 		return messageDetails(f.Server.ProtoReflect(), 0)
 	case f.Legacy != nil:
 		return messageDetails(f.Legacy.ProtoReflect(), 0)
+	case f.VinsJSON:
+		decoded, _ := embeddedJSON(f.Raw, 0)
+		return decoded
 	default:
 		return nil
 	}

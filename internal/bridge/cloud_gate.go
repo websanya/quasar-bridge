@@ -31,7 +31,7 @@ func (n *Native) holdCloud(f wire.Frame, kind websocket.MessageType, data []byte
 	var closeStream uint32
 	closing := false
 	if f.Server == nil {
-		if len(data) >= 4 {
+		if kind == websocket.MessageBinary && len(data) >= 4 {
 			p = n.cloudStreams[binary.BigEndian.Uint32(data)]
 		}
 	} else if sc := f.Server.GetStreamControl(); sc != nil {
@@ -63,7 +63,11 @@ func (n *Native) holdCloud(f wire.Frame, kind websocket.MessageType, data []byte
 			if response := event.GetDeferredAliceResponse(); response != nil {
 				directives = response.GetBaseResponse().GetDirectives()
 			}
-			if !safeCloudOutput(directives) {
+			safe := safeCloudOutput(directives)
+			if !safe && (p.legacyVins || f.VinsJSON) {
+				safe = safeVinsCloudOutput(directives)
+			}
+			if !safe {
 				// Output buffering cannot undo an action already run by the cloud.
 				// Abort further local work; actions already run cannot be undone.
 				p.canceled = true

@@ -33,7 +33,7 @@ func Probe(data []byte, d Direction) ProbeResult {
 		}
 	}
 	for offset := 0; offset < min(len(data), 33); offset++ {
-		if f := Decode(data[offset:], d); f.Kind() != "opaque" {
+		if f := Decode(data[offset:], d); f.Kind() != "opaque" && !f.VinsJSON {
 			r.Offset = offset
 			r.Format = "protobuf"
 			r.Kind = f.Kind()

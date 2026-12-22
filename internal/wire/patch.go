@@ -21,7 +21,11 @@ func EnableApproval(f Frame) ([]byte, error) {
 		return nil, errors.New("not an Alice input")
 	}
 	prefix := len(f.Prefix)
-	body, err := patchVarint(f.Raw[prefix:], []protowire.Number{1, field, 3, 17, 4}, 1)
+	path := []protowire.Number{1, field, 3, 17, 4}
+	if f.Legacy != nil {
+		path = []protowire.Number{2, 2, 3, 17, 4}
+	}
+	body, err := patchVarint(f.Raw[prefix:], path, 1)
 	if err != nil {
 		return nil, err
 	}
