@@ -172,7 +172,7 @@ func TestLegacyVinsLocalMusicRouteHoldsCloudAndPlaysStream(t *testing.T) {
 
 	close(release)
 
-	cancelEv := waitVinsEnvelope(t, ctx, up, "event", "Vins", "CancelRequest")
+	cancelEv := waitVinsEnvelope(t, ctx, up, "event", "System", "CancelRequest")
 	cancelPayload, _ := cancelEv["event"].(map[string]any)["payload"].(map[string]any)
 	if cancelPayload["requestMessageId"] != requestID || cancelPayload["reason"] != "local_execution" {
 		t.Fatalf("cancel payload=%v", cancelPayload)
@@ -278,7 +278,7 @@ func TestLegacyVinsYandexRouteReplaysHeldCloudAndSendsJSONContinue(t *testing.T)
 
 	close(release)
 
-	contEv := waitVinsEnvelope(t, ctx, up, "event", "Vins", "ContinueRequest")
+	contEv := waitVinsEnvelope(t, ctx, up, "event", "System", "ContinueRequest")
 	contPayload, _ := contEv["event"].(map[string]any)["payload"].(map[string]any)
 	if contPayload["requestMessageId"] != requestID {
 		t.Fatalf("ContinueRequest payload=%v", contPayload)
@@ -362,7 +362,7 @@ func TestLegacyVinsEarlyServerActionDroppedOnLocalRoute(t *testing.T) {
 
 	close(release)
 
-	cancelEv := waitVinsEnvelope(t, ctx, up, "event", "Vins", "CancelRequest")
+	cancelEv := waitVinsEnvelope(t, ctx, up, "event", "System", "CancelRequest")
 	cancelPayload, _ := cancelEv["event"].(map[string]any)["payload"].(map[string]any)
 	if cancelPayload["requestMessageId"] != requestID {
 		t.Fatalf("cancel payload=%v", cancelPayload)
@@ -451,7 +451,7 @@ func TestLegacyVinsEarlyServerActionReplayedOnYandexRoute(t *testing.T) {
 
 	close(release)
 
-	contEv := waitVinsEnvelope(t, ctx, up, "event", "Vins", "ContinueRequest")
+	contEv := waitVinsEnvelope(t, ctx, up, "event", "System", "ContinueRequest")
 	contPayload, _ := contEv["event"].(map[string]any)["payload"].(map[string]any)
 	if contPayload["requestMessageId"] != requestID {
 		t.Fatalf("ContinueRequest payload=%v", contPayload)
@@ -493,8 +493,14 @@ func TestMarshalVinsContinueCancelEnvelope(t *testing.T) {
 	if err := json.Unmarshal(b, &env); err != nil {
 		t.Fatal(err)
 	}
-	if env.Event.Header["refMessageId"] != "req-1" || env.Event.Payload["requestMessageId"] != "req-1" {
-		t.Fatalf("continue = %+v", env.Event)
+	if env.Event.Header["namespace"] != "System" {
+		t.Fatalf("continue namespace = %v, want System", env.Event.Header["namespace"])
+	}
+	if _, ok := env.Event.Header["refMessageId"]; ok {
+		t.Fatalf("continue refMessageId = %v, want absent", env.Event.Header["refMessageId"])
+	}
+	if env.Event.Payload["requestMessageId"] != "req-1" {
+		t.Fatalf("continue payload = %+v", env.Event.Payload)
 	}
 
 	env = struct {
@@ -510,11 +516,17 @@ func TestMarshalVinsContinueCancelEnvelope(t *testing.T) {
 	if err := json.Unmarshal(b, &env); err != nil {
 		t.Fatal(err)
 	}
-	if env.Event.Header["refMessageId"] != "req-2" || env.Event.Payload["reason"] != "local_execution" {
-		t.Fatalf("cancel = %+v", env.Event)
+	if env.Event.Header["namespace"] != "System" {
+		t.Fatalf("cancel namespace = %v, want System", env.Event.Header["namespace"])
 	}
-	if le, ok := env.Event.Payload["local_execution"].(map[string]any); !ok || len(le) != 0 {
-		t.Fatalf("local_execution = %#v", env.Event.Payload["local_execution"])
+	if _, ok := env.Event.Header["refMessageId"]; ok {
+		t.Fatalf("cancel refMessageId = %v, want absent", env.Event.Header["refMessageId"])
+	}
+	if env.Event.Payload["reason"] != "local_execution" {
+		t.Fatalf("cancel payload = %+v", env.Event.Payload)
+	}
+	if _, ok := env.Event.Payload["local_execution"]; ok {
+		t.Fatalf("cancel local_execution = %#v, want absent", env.Event.Payload["local_execution"])
 	}
 }
 
@@ -597,7 +609,7 @@ func TestLegacyVinsHoldsStreamingDeferredAndTimingsUntilLocalReply(t *testing.T)
 
 	close(release)
 
-	_ = waitVinsEnvelope(t, ctx, up, "event", "Vins", "CancelRequest")
+	_ = waitVinsEnvelope(t, ctx, up, "event", "System", "CancelRequest")
 	respEv := waitVinsEnvelope(t, ctx, down, "directive", "Vins", "VinsResponse")
 	respDir, _ := respEv["directive"].(map[string]any)
 	respHeader, _ := respDir["header"].(map[string]any)
@@ -768,7 +780,7 @@ func TestLegacyVinsYandexRouteReplaysStreamingSequenceInOrder(t *testing.T) {
 	}
 
 	close(release)
-	_ = waitVinsEnvelope(t, ctx, up, "event", "Vins", "ContinueRequest")
+	_ = waitVinsEnvelope(t, ctx, up, "event", "System", "ContinueRequest")
 
 	for i, want := range seq {
 		select {

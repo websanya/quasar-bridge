@@ -23,10 +23,9 @@ func marshalVinsContinue(requestMessageID string) ([]byte, error) {
 	return json.Marshal(map[string]any{
 		"event": map[string]any{
 			"header": map[string]any{
-				"namespace":    "Vins",
-				"name":         "ContinueRequest",
-				"messageId":    newID(),
-				"refMessageId": requestMessageID,
+				"namespace": "System",
+				"name":      "ContinueRequest",
+				"messageId": newID(),
 			},
 			"payload": map[string]any{
 				"requestMessageId": requestMessageID,
@@ -39,15 +38,13 @@ func marshalVinsCancel(requestMessageID string) ([]byte, error) {
 	return json.Marshal(map[string]any{
 		"event": map[string]any{
 			"header": map[string]any{
-				"namespace":    "Vins",
-				"name":         "CancelRequest",
-				"messageId":    newID(),
-				"refMessageId": requestMessageID,
+				"namespace": "System",
+				"name":      "CancelRequest",
+				"messageId": newID(),
 			},
 			"payload": map[string]any{
 				"requestMessageId": requestMessageID,
 				"reason":           "local_execution",
-				"local_execution":  map[string]any{},
 			},
 		},
 	})
@@ -62,10 +59,12 @@ func marshalVinsTTSGenerate(ttsID, text string) ([]byte, error) {
 				"messageId": ttsID,
 			},
 			"payload": map[string]any{
-				"text":   text,
-				"lang":   "ru-RU",
-				"format": "audio/opus",
-				"voice":  "shitova.us",
+				"text":    text,
+				"voice":   "shitova.us",
+				"emotion": "neutral",
+				"lang":    "ru-RU",
+				"format":  "audio/opus",
+				"quality": "UltraHigh",
 			},
 		},
 	})

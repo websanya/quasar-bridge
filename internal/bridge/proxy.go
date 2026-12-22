@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"github.com/skrashevich/quasar-bridge/internal/journal"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -103,6 +104,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for {
 			kind, data, err := src.Read(ctx)
 			if err != nil {
+				if ctx.Err() == nil {
+					slog.Warn("ws_read_closed", "direction", direction, "error", err)
+				}
 				return
 			}
 			if trace != nil {
@@ -122,6 +126,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					err = session.Server(ctx, kind, data)
 				}
 				if err != nil {
+					if ctx.Err() == nil {
+						slog.Warn("ws_session_error", "direction", direction, "error", err)
+					}
 					return
 				}
 				continue
