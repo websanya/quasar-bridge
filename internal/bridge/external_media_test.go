@@ -17,6 +17,8 @@ func resetExternalMediaState(t *testing.T) {
 	t.Helper()
 	extMediaMu.Lock()
 	extMediaActiveAt = map[externalMediaActiveKey]time.Time{}
+	extMediaGen = map[string]uint64{}
+	extMediaGlobalGen = 0
 	extMediaMu.Unlock()
 	extMediaPendingMu.Lock()
 	extMediaPending = map[string]externalMediaPendingHit{}
@@ -348,7 +350,7 @@ func TestExternalMediaPlayHookActivation(t *testing.T) {
 	speaker := externalMediaSpeakerKey(ctx)
 	playCtx := sound.WithPlayer(ctx, func(_ context.Context, _ sound.Request) error { return nil })
 
-	if err := sound.Play(playCtx, sound.Request{URL: firstSrv.URL + "/stream.mp3"}); err != nil {
+	if err := sound.Play(playCtx, sound.Request{URL: firstSrv.URL + "/stream.mp3", Live: true}); err != nil {
 		t.Fatalf("sound.Play error: %v", err)
 	}
 	if !externalMediaActiveFor(speaker, 0) {
@@ -438,5 +440,250 @@ func TestExternalMediaActiveResetAndStop(t *testing.T) {
 	}
 	if externalMediaActiveFor(speaker, 0) {
 		t.Fatalf("expected stop to clear active state")
+	}
+}
+
+func TestExternalMediaExclusiveOwnershipHandoff(t *testing.T) {
+	resetExternalMediaState(t)
+	speaker := externalMediaSpeakerKey(context.Background())
+
+	setExternalMediaActiveFor(speaker, 0, true)
+	if !externalMediaActiveFor(speaker, 0) {
+		t.Fatalf("expected endpoint 0 active")
+	}
+	setExternalMediaActiveFor(speaker, 1, true)
+	if externalMediaActiveFor(speaker, 0) {
+		t.Fatalf("expected endpoint 0 cleared when endpoint 1 became active")
+	}
+	if !externalMediaActiveFor(speaker, 1) {
+		t.Fatalf("expected endpoint 1 active")
+	}
+	setExternalMediaActiveFor(speaker, 0, true)
+	if externalMediaActiveFor(speaker, 1) {
+		t.Fatalf("expected endpoint 1 cleared when endpoint 0 became active again")
+	}
+	if !externalMediaActiveFor(speaker, 0) {
+		t.Fatalf("expected endpoint 0 active")
+	}
+	if externalMediaActiveFor("other-room", 0) {
+		t.Fatalf("expected handoff scoped to the speaker")
+	}
+}
+
+func TestExternalMediaStreamPrefixHookAndLiveChime(t *testing.T) {
+	resetExternalMediaState(t)
+	firstSrv := httptest.NewServer(http.NotFoundHandler())
+	defer firstSrv.Close()
+	secondSrv := httptest.NewServer(http.NotFoundHandler())
+	defer secondSrv.Close()
+
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_ENDPOINTS", `[
+		{"url": "`+firstSrv.URL+`", "stream_prefix": "tonearm-"},
+		{"url": "`+secondSrv.URL+`"}
+	]`)
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_TOKEN", "")
+
+	ctx := context.Background()
+	speaker := externalMediaSpeakerKey(ctx)
+	playCtx := sound.WithPlayer(ctx, func(_ context.Context, _ sound.Request) error { return nil })
+
+	// StreamPrefix wins over origin: the URL origin matches endpoint 1 but the
+	// stream id claims endpoint 0.
+	if err := sound.Play(playCtx, sound.Request{URL: secondSrv.URL + "/stream.mp3", StreamID: "tonearm-9", Live: true}); err != nil {
+		t.Fatalf("sound.Play error: %v", err)
+	}
+	if !externalMediaActiveFor(speaker, 0) {
+		t.Fatalf("expected stream prefix to activate endpoint 0")
+	}
+	if externalMediaActiveFor(speaker, 1) {
+		t.Fatalf("expected origin-only endpoint untouched")
+	}
+
+	// Live:false unrelated chime must not wipe the active owner.
+	if err := sound.Play(playCtx, sound.Request{URL: "http://127.0.0.1:1/chime.mp3"}); err != nil {
+		t.Fatalf("sound.Play error: %v", err)
+	}
+	if !externalMediaActiveFor(speaker, 0) {
+		t.Fatalf("expected Live:false chime to keep endpoint 0 active")
+	}
+
+	// Live:true unrelated stream does wipe it.
+	if err := sound.Play(playCtx, sound.Request{URL: "http://127.0.0.1:1/radio.mp3", Live: true}); err != nil {
+		t.Fatalf("sound.Play error: %v", err)
+	}
+	if externalMediaActiveFor(speaker, 0) {
+		t.Fatalf("expected Live:true foreign stream to clear active state")
+	}
+}
+
+func TestExternalMediaWildcardTrigger(t *testing.T) {
+	resetExternalMediaState(t)
+	rec := &recordedExternalMedia{}
+	srv := httptest.NewServer(rec.serve(func(externalMediaRequest) externalMediaResponse {
+		return externalMediaResponse{Handled: true}
+	}))
+	defer srv.Close()
+
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_ENDPOINTS", `[{"url": "`+srv.URL+`", "triggers": ["*"]}]`)
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_TRIGGERS", "jazz")
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_TOKEN", "")
+
+	if !externalMediaMatches(context.Background(), "play classical") {
+		t.Fatalf("expected wildcard trigger to match any text even with global triggers set")
+	}
+}
+
+func TestExternalMediaStaleGenerationDiscardsSlowResponse(t *testing.T) {
+	resetExternalMediaState(t)
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var calls int
+	var callsMu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		callsMu.Lock()
+		calls++
+		callsMu.Unlock()
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(externalMediaResponse{
+			Handled: true,
+			Active:  true,
+			Audio:   &externalMediaAudio{URL: "http://127.0.0.1:1/stream.mp3", Live: true},
+		})
+	}))
+	defer srv.Close()
+
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_URL", srv.URL)
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_TOKEN", "")
+
+	var played []sound.Request
+	ctx := sound.WithPlayer(context.Background(), func(_ context.Context, req sound.Request) error {
+		played = append(played, req)
+		return nil
+	})
+
+	type result struct {
+		speech string
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		speech, err := handleExternalMedia(ctx, "play something slow")
+		done <- result{speech: speech, err: err}
+	}()
+
+	<-entered
+	// Supersede the in-flight lookup while the webhook is still slow.
+	markExternalMediaInactive(nil)
+	close(release)
+
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("expected silent stale discard, got error: %v", res.err)
+	}
+	if res.speech != "" {
+		t.Fatalf("expected no speech from stale response, got %q", res.speech)
+	}
+	callsMu.Lock()
+	gotCalls := calls
+	callsMu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("expected the slow webhook to be called once, got %d", gotCalls)
+	}
+	if len(played) != 0 {
+		t.Fatalf("expected stale response to skip playback, got %+v", played)
+	}
+	if externalMediaActive(context.Background()) {
+		t.Fatalf("expected stale response to skip active marks")
+	}
+}
+
+func TestExternalMediaTriggerWordBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		text, trigger string
+		want          bool
+	}{
+		{"алиса сделай теплый свет", "епл", false},
+		{"алиса сделай тёплая ванна", "епл", false},
+		{"алиса включи епл мьюзик", "епл", true},
+		{"алиса включи яблочную музыку", "яблочн", true},
+		{"алиса включи, епл-мьюзик!", "епл мьюзик", true},
+		{"епл новый мьюзик", "епл мьюзик", false},
+	} {
+		if got := externalMediaMatchesTrigger(tc.text, []string{tc.trigger}); got != tc.want {
+			t.Errorf("match(%q, %q) = %v, want %v", tc.text, tc.trigger, got, tc.want)
+		}
+	}
+}
+
+func TestExternalMediaOriginOnlyChimeKeepsOwner(t *testing.T) {
+	resetExternalMediaState(t)
+	firstSrv := httptest.NewServer(http.NotFoundHandler())
+	defer firstSrv.Close()
+	secondSrv := httptest.NewServer(http.NotFoundHandler())
+	defer secondSrv.Close()
+
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_ENDPOINTS", `[
+		{"url": "`+firstSrv.URL+`", "stream_prefix": "tonearm-"},
+		{"url": "`+secondSrv.URL+`"}
+	]`)
+	speaker := externalMediaSpeakerKey(context.Background())
+	ctx := sound.WithPlayer(context.Background(), func(context.Context, sound.Request) error { return nil })
+
+	if err := sound.Play(ctx, sound.Request{URL: secondSrv.URL + "/a.mp3", StreamID: "tonearm-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if !externalMediaActiveFor(speaker, 0) {
+		t.Fatal("expected Live:false prefix match to claim ownership")
+	}
+	if err := sound.Play(ctx, sound.Request{URL: secondSrv.URL + "/chime.mp3"}); err != nil {
+		t.Fatal(err)
+	}
+	if !externalMediaActiveFor(speaker, 0) || externalMediaActiveFor(speaker, 1) {
+		t.Fatal("expected origin-only chime to keep the tonearm owner")
+	}
+}
+
+func TestExternalMediaGenerationBumpDuringPlayback(t *testing.T) {
+	resetExternalMediaState(t)
+	speaker := externalMediaSpeakerKey(context.Background())
+	clearExternalMediaActiveFor(speaker)
+	if setExternalMediaActiveIfGen(speaker, 0, true, 0, 0) || externalMediaActiveFor(speaker, 0) {
+		t.Fatal("expected outdated generation to be refused")
+	}
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(externalMediaResponse{
+			Handled: true,
+			Active:  true,
+			Speech:  "Playing.",
+			Audio:   &externalMediaAudio{URL: srv.URL + "/stream.mp3", Live: true},
+		})
+	}))
+	defer srv.Close()
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_URL", srv.URL)
+
+	var played []sound.Request
+	ctx := sound.WithPlayer(context.Background(), func(_ context.Context, req sound.Request) error {
+		played = append(played, req)
+		if req.URL != "" {
+			markExternalMediaInactive(nil)
+		}
+		return nil
+	})
+	speech, err := handleExternalMedia(ctx, "play")
+	if err != nil || speech != "" {
+		t.Fatalf("got speech=%q err=%v, want silent discard", speech, err)
+	}
+	if len(played) != 2 || played[1].Command != "stop" {
+		t.Fatalf("expected playback then stop, got %+v", played)
+	}
+	if externalMediaActive(ctx) {
+		t.Fatal("expected no active mark")
 	}
 }

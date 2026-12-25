@@ -468,11 +468,16 @@ func (n *Native) server(ctx context.Context, k websocket.MessageType, data []byt
 		var ds []string
 		for _, d := range r.GetResponse().GetDirectives() {
 			ds = append(ds, d.GetType()+":"+d.GetName())
-			if d.GetType() == "client_action" && d.GetName() == "audio_play" {
-				if p != nil {
-					markExternalMediaInactive(p.ctx)
-				} else {
-					markExternalMediaInactive(nil)
+			if d.GetType() == "client_action" {
+				switch d.GetName() {
+				case "audio_play", "music_play", "radio_play", "audio_stop", "player_pause", "clear_queue":
+					// A dropped reply to a local or canceled utterance must not
+					// invalidate in-flight external media.
+					if p == nil {
+						markExternalMediaInactive(ctx)
+					} else if !p.local && !p.canceled {
+						markExternalMediaInactive(p.ctx)
+					}
 				}
 			}
 		}

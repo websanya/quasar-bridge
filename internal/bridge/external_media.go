@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/skrashevich/quasar-bridge/internal/dialogue"
 	"github.com/skrashevich/quasar-bridge/internal/reply"
@@ -44,10 +46,11 @@ type externalMediaResponse struct {
 
 // externalMediaEndpointConfig is one item of QUASAR_EXTERNAL_MEDIA_ENDPOINTS.
 type externalMediaEndpointConfig struct {
-	URL      string                  `json:"url"`
-	TokenEnv string                  `json:"token_env"`
-	Token    string                  `json:"token"`
-	Triggers externalMediaTriggerList `json:"triggers"`
+	URL          string                   `json:"url"`
+	TokenEnv     string                   `json:"token_env"`
+	Token        string                   `json:"token"`
+	Triggers     externalMediaTriggerList `json:"triggers"`
+	StreamPrefix string                   `json:"stream_prefix"`
 }
 
 // externalMediaTriggerList accepts both a JSON array and a comma or
@@ -76,9 +79,10 @@ func (l *externalMediaTriggerList) UnmarshalJSON(data []byte) error {
 }
 
 type externalMediaEndpoint struct {
-	URL      string
-	Token    string
-	Triggers []string
+	URL          string
+	Token        string
+	Triggers     []string
+	StreamPrefix string
 }
 
 type externalMediaActiveKey struct {
@@ -93,10 +97,19 @@ type externalMediaPendingHit struct {
 }
 
 var (
-	extMediaMatchClient = &http.Client{Timeout: 350 * time.Millisecond}
-	extMediaPlayClient  = &http.Client{Timeout: 20 * time.Second}
+	// extMediaTransport keeps warm idle connections shared between the fast
+	// match probe and the slower playback client.
+	extMediaTransport = &http.Transport{
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     5 * time.Minute,
+	}
+	extMediaMatchClient = &http.Client{Timeout: 350 * time.Millisecond, Transport: extMediaTransport}
+	extMediaPlayClient  = &http.Client{Timeout: 20 * time.Second, Transport: extMediaTransport}
 
 	extMediaMu        sync.Mutex
+	extMediaGen       = map[string]uint64{}
+	extMediaGlobalGen uint64
 
 	extMediaActiveAt  = map[externalMediaActiveKey]time.Time{}
 	extMediaActiveTTL = 2 * time.Hour
@@ -108,25 +121,75 @@ var (
 
 const extMediaDefaultSpeaker = "default"
 
+// externalMediaGenToken marks playback issued by handleExternalMedia, so the
+// play hook does not treat it as a foreign event that supersedes itself.
+type externalMediaGenToken struct{ gen, globalGen uint64 }
+
+type externalMediaGenKey struct{}
+
 func init() {
 	// Link play_sound with external media without an import cycle: the sound
 	// package calls this hook after a successful playback.
 	sound.RegisterPlayHook(func(ctx context.Context, req sound.Request) {
 		speaker := externalMediaSpeakerKey(ctx)
+		var own externalMediaGenToken
+		var isOwn bool
+		if ctx != nil {
+			own, isOwn = ctx.Value(externalMediaGenKey{}).(externalMediaGenToken)
+		}
+		claim := func(index int) {
+			if isOwn {
+				setExternalMediaActiveIfGen(speaker, index, true, own.gen, own.globalGen)
+				return
+			}
+			setExternalMediaActiveFor(speaker, index, true)
+		}
+		drop := func() {
+			if isOwn {
+				dropExternalMediaActiveIfGen(speaker, own.gen, own.globalGen)
+				return
+			}
+			clearExternalMediaActiveFor(speaker)
+		}
 		if req.URL != "" {
 			origin := externalMediaOrigin(req.URL)
 			if origin == "" {
 				return
 			}
-			for i, ep := range externalMediaEndpoints() {
-				if externalMediaOrigin(ep.URL) == origin {
-					setExternalMediaActiveFor(speaker, i, true)
+			endpoints := externalMediaEndpoints()
+			owner := -1
+			matchedByPrefix := false
+			for i, ep := range endpoints {
+				if ep.StreamPrefix != "" && strings.HasPrefix(req.StreamID, ep.StreamPrefix) {
+					owner = i
+					matchedByPrefix = true
+					break
 				}
+			}
+			if owner < 0 {
+				for i, ep := range endpoints {
+					if externalMediaOrigin(ep.URL) == origin {
+						owner = i
+						break
+					}
+				}
+			}
+			if owner >= 0 {
+				// A short chime from a shared origin must not evict the owner.
+				if matchedByPrefix || req.Live {
+					claim(owner)
+				}
+				return
+			}
+			// Short Live:false reminder chimes must not wipe active playback;
+			// only a real foreign Live stream does.
+			if req.Live {
+				drop()
 			}
 			return
 		}
 		if req.Command == "stop" || req.Command == "pause" {
-			clearExternalMediaActiveFor(speaker)
+			drop()
 		}
 	})
 }
@@ -186,7 +249,7 @@ func externalMediaEndpoints() []externalMediaEndpoint {
 				if len(triggers) == 0 {
 					triggers = globalTriggers
 				}
-				endpoints = append(endpoints, externalMediaEndpoint{URL: endpointURL, Token: token, Triggers: triggers})
+				endpoints = append(endpoints, externalMediaEndpoint{URL: endpointURL, Token: token, Triggers: triggers, StreamPrefix: strings.TrimSpace(cfg.StreamPrefix)})
 			}
 			if len(endpoints) > 0 {
 				return endpoints
@@ -240,8 +303,30 @@ func externalMediaActiveFor(speaker string, index int) bool {
 func setExternalMediaActiveFor(speaker string, index int, active bool) {
 	extMediaMu.Lock()
 	defer extMediaMu.Unlock()
+	setExternalMediaActiveLocked(speaker, index, active)
+}
+
+// setExternalMediaActiveIfGen applies the verdict only if no newer lookup or
+// clear happened since gen and globalGen were captured.
+func setExternalMediaActiveIfGen(speaker string, index int, active bool, gen, globalGen uint64) bool {
+	extMediaMu.Lock()
+	defer extMediaMu.Unlock()
+	if extMediaGen[speaker] != gen || extMediaGlobalGen != globalGen {
+		return false
+	}
+	setExternalMediaActiveLocked(speaker, index, active)
+	return true
+}
+
+func setExternalMediaActiveLocked(speaker string, index int, active bool) {
 	key := externalMediaActiveKey{Speaker: speaker, Index: index}
 	if active {
+		// Exclusive ownership: one external source per speaker at a time.
+		for other := range extMediaActiveAt {
+			if other.Speaker == speaker && other.Index != index {
+				delete(extMediaActiveAt, other)
+			}
+		}
 		extMediaActiveAt[key] = time.Now()
 	} else {
 		delete(extMediaActiveAt, key)
@@ -251,6 +336,19 @@ func setExternalMediaActiveFor(speaker string, index int, active bool) {
 func clearExternalMediaActiveFor(speaker string) {
 	extMediaMu.Lock()
 	defer extMediaMu.Unlock()
+	extMediaGen[speaker]++
+	deleteExternalMediaActiveLocked(speaker)
+}
+
+func dropExternalMediaActiveIfGen(speaker string, gen, globalGen uint64) {
+	extMediaMu.Lock()
+	defer extMediaMu.Unlock()
+	if extMediaGen[speaker] == gen && extMediaGlobalGen == globalGen {
+		deleteExternalMediaActiveLocked(speaker)
+	}
+}
+
+func deleteExternalMediaActiveLocked(speaker string) {
 	for key := range extMediaActiveAt {
 		if key.Speaker == speaker {
 			delete(extMediaActiveAt, key)
@@ -275,10 +373,12 @@ func markExternalMediaInactive(ctx context.Context) {
 	extMediaMu.Lock()
 	defer extMediaMu.Unlock()
 	if ctx == nil {
+		extMediaGlobalGen++
 		extMediaActiveAt = map[externalMediaActiveKey]time.Time{}
 		return
 	}
 	speaker := externalMediaSpeakerKey(ctx)
+	extMediaGen[speaker]++
 	for key := range extMediaActiveAt {
 		if key.Speaker == speaker {
 			delete(extMediaActiveAt, key)
@@ -332,11 +432,38 @@ func externalMediaMatchesTrigger(text string, triggers []string) bool {
 	if len(triggers) == 0 {
 		return true
 	}
-	low := strings.ReplaceAll(strings.ToLower(text), "ё", "е")
+	words := externalMediaWords(text)
 	for _, t := range triggers {
-		if strings.Contains(low, t) {
+		if t == "*" {
 			return true
 		}
+		if externalMediaContainsWords(words, externalMediaWords(t)) {
+			return true
+		}
+	}
+	return false
+}
+
+func externalMediaWords(s string) []string {
+	s = strings.ReplaceAll(strings.ToLower(s), "ё", "е")
+	return strings.FieldsFunc(s, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+}
+
+// externalMediaContainsWords finds trigger as consecutive words. Trigger words
+// of four or more runes also match as a word prefix.
+func externalMediaContainsWords(words, trigger []string) bool {
+	if len(trigger) == 0 {
+		return false
+	}
+next:
+	for i := 0; i+len(trigger) <= len(words); i++ {
+		for j, tw := range trigger {
+			w := words[i+j]
+			if w != tw && (utf8.RuneCountInString(tw) < 4 || !strings.HasPrefix(w, tw)) {
+				continue next
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -433,6 +560,16 @@ func handleExternalMedia(ctx context.Context, text string) (string, error) {
 		ctx = context.Background()
 	}
 	speaker := externalMediaSpeakerKey(ctx)
+	extMediaMu.Lock()
+	extMediaGen[speaker]++
+	gen := extMediaGen[speaker]
+	globalGen := extMediaGlobalGen
+	extMediaMu.Unlock()
+	stale := func() bool {
+		extMediaMu.Lock()
+		defer extMediaMu.Unlock()
+		return extMediaGen[speaker] != gen || extMediaGlobalGen != globalGen
+	}
 
 	index := -1
 	var resp *externalMediaResponse
@@ -481,6 +618,12 @@ func handleExternalMedia(ctx context.Context, text string) (string, error) {
 		}
 	}
 
+	if stale() {
+		// A newer clear or markExternalMediaInactive superseded this lookup.
+		return "", nil
+	}
+
+	ctx = context.WithValue(ctx, externalMediaGenKey{}, externalMediaGenToken{gen: gen, globalGen: globalGen})
 	if resp.SuppressListening {
 		reply.SuppressListening(ctx)
 	}
@@ -505,6 +648,11 @@ func handleExternalMedia(ctx context.Context, text string) (string, error) {
 	}
 	// Apply the endpoint verdict after playback so a stop triggered above
 	// cannot wipe a fresh active mark.
-	setExternalMediaActiveFor(speaker, index, resp.Active)
+	if !setExternalMediaActiveIfGen(speaker, index, resp.Active, gen, globalGen) {
+		if resp.Audio != nil && strings.TrimSpace(resp.Audio.URL) != "" {
+			_ = sound.Play(ctx, sound.Request{Command: "stop"})
+		}
+		return "", nil
+	}
 	return strings.TrimSpace(resp.Speech), nil
 }
