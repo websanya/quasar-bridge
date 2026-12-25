@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"uuid"
 )
 
@@ -53,6 +54,27 @@ func WithPlayer(ctx context.Context, player func(context.Context, Request) error
 	return context.WithValue(ctx, playerKey{}, player)
 }
 
+// playHook lets other packages react to playback without being imported from
+// this leaf package. The bridge registers its external media hook in init.
+var playHook struct {
+	mu sync.Mutex
+	fn func(context.Context, Request)
+}
+
+// RegisterPlayHook installs a callback that runs after a successful playback
+// of an HTTP URL or a stop/pause command.
+func RegisterPlayHook(fn func(context.Context, Request)) {
+	playHook.mu.Lock()
+	playHook.fn = fn
+	playHook.mu.Unlock()
+}
+
+func currentPlayHook() func(context.Context, Request) {
+	playHook.mu.Lock()
+	defer playHook.mu.Unlock()
+	return playHook.fn
+}
+
 func Play(ctx context.Context, request Request) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -61,5 +83,13 @@ func Play(ctx context.Context, request Request) error {
 	if !ok || player == nil {
 		return errors.New("play_sound requires a current speaker request")
 	}
-	return player(ctx, request)
+	if err := player(ctx, request); err != nil {
+		return err
+	}
+	if request.URL != "" || request.Command == "stop" || request.Command == "pause" {
+		if hook := currentPlayHook(); hook != nil {
+			hook(ctx, request)
+		}
+	}
+	return nil
 }
