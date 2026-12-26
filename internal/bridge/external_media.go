@@ -3,9 +3,11 @@ package bridge
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -117,6 +119,18 @@ var (
 	extMediaPendingMu  sync.Mutex
 	extMediaPending    = map[string]externalMediaPendingHit{}
 	extMediaPendingTTL = 15 * time.Second
+
+	// Log dedup state. Only a digest of the raw value is kept, never the value.
+	extMediaLogMu             sync.Mutex
+	extMediaLastInvalidDigest [32]byte
+	extMediaHasInvalidDigest  bool
+	extMediaLastLogSource     string
+	extMediaLastLogCount      int
+	extMediaLastLogSkipped    int
+	extMediaHasLogState       bool
+	extMediaHasSkipLog        bool
+	extMediaLastSkipSource    string
+	extMediaLastSkipCount     int
 )
 
 const extMediaDefaultSpeaker = "default"
@@ -221,19 +235,92 @@ func externalMediaTriggers() []string {
 	return normalizeExternalMediaTriggers(splitExternalMediaList(os.Getenv("QUASAR_EXTERNAL_MEDIA_TRIGGERS")))
 }
 
+// externalMediaSafeError describes a decode error without quoting the input:
+// json errors may embed literal values, which could be an inline token.
+func externalMediaSafeError(err error) string {
+	switch e := err.(type) {
+	case nil:
+		return ""
+	case *json.SyntaxError:
+		return fmt.Sprintf("syntax error at offset %d", e.Offset)
+	case *json.UnmarshalTypeError:
+		return fmt.Sprintf("type mismatch at offset %d, field %q", e.Offset, e.Field)
+	default:
+		return "decode error"
+	}
+}
+
+// noteInvalidExternalMediaEndpoints warns once per distinct raw value. The raw
+// value is never logged because it may contain inline tokens.
+func noteInvalidExternalMediaEndpoints(raw string, err error, reason string) {
+	sum := sha256.Sum256([]byte(raw))
+	extMediaLogMu.Lock()
+	defer extMediaLogMu.Unlock()
+	if extMediaHasInvalidDigest && extMediaLastInvalidDigest == sum {
+		return
+	}
+	extMediaHasInvalidDigest, extMediaLastInvalidDigest = true, sum
+	slog.Warn("external_media_endpoints_invalid", "reason", reason, "error", externalMediaSafeError(err), "len", len(raw))
+}
+
+// noteValidExternalMediaEndpoints logs the configured endpoint state when it
+// changes and rearms the invalid value warning. Only counts are logged, never
+// token or URL values.
+func noteValidExternalMediaEndpoints(source string, count, skipped int) {
+	extMediaLogMu.Lock()
+	defer extMediaLogMu.Unlock()
+	extMediaHasInvalidDigest = false
+	if extMediaHasLogState &&
+		extMediaLastLogSource == source &&
+		extMediaLastLogCount == count &&
+		extMediaLastLogSkipped == skipped {
+		return
+	}
+	extMediaHasLogState = true
+	extMediaLastLogSource = source
+	extMediaLastLogCount = count
+	extMediaLastLogSkipped = skipped
+	slog.Info("external_media_configured", "source", source, "count", count, "skipped", skipped)
+}
+
+// noteExternalMediaSkipped warns once per distinct (source, skipped) state so
+// a blank-URL skip does not spam logs on every lookup.
+func noteExternalMediaSkipped(source string, skipped int) {
+	if skipped == 0 {
+		return
+	}
+	extMediaLogMu.Lock()
+	defer extMediaLogMu.Unlock()
+	if extMediaHasSkipLog && extMediaLastSkipSource == source && extMediaLastSkipCount == skipped {
+		return
+	}
+	extMediaHasSkipLog = true
+	extMediaLastSkipSource = source
+	extMediaLastSkipCount = skipped
+	slog.Warn("external_media_endpoints_skipped", "source", source, "skipped", skipped)
+}
+
+// LogExternalMediaConfig resolves the endpoint chain (logging its state) and
+// returns the number of endpoints.
+func LogExternalMediaConfig() int { return len(externalMediaEndpoints()) }
+
 // externalMediaEndpoints resolves the webhook chain. Priority:
 // QUASAR_EXTERNAL_MEDIA_ENDPOINTS, then QUASAR_EXTERNAL_MEDIA_URLS, then the
 // legacy single QUASAR_EXTERNAL_MEDIA_URL.
 func externalMediaEndpoints() []externalMediaEndpoint {
 	if raw := strings.TrimSpace(os.Getenv("QUASAR_EXTERNAL_MEDIA_ENDPOINTS")); raw != "" {
 		var configs []externalMediaEndpointConfig
-		if err := json.Unmarshal([]byte(raw), &configs); err == nil {
+		if err := json.Unmarshal([]byte(raw), &configs); err != nil {
+			noteInvalidExternalMediaEndpoints(raw, err, "json_unmarshal")
+		} else {
 			globalToken := externalMediaToken()
 			globalTriggers := externalMediaTriggers()
 			endpoints := make([]externalMediaEndpoint, 0, len(configs))
+			skipped := 0
 			for _, cfg := range configs {
 				endpointURL := strings.TrimSpace(cfg.URL)
 				if endpointURL == "" {
+					skipped++
 					continue
 				}
 				token := strings.TrimSpace(cfg.Token)
@@ -252,24 +339,33 @@ func externalMediaEndpoints() []externalMediaEndpoint {
 				endpoints = append(endpoints, externalMediaEndpoint{URL: endpointURL, Token: token, Triggers: triggers, StreamPrefix: strings.TrimSpace(cfg.StreamPrefix)})
 			}
 			if len(endpoints) > 0 {
+				noteExternalMediaSkipped("endpoints", skipped)
+				noteValidExternalMediaEndpoints("endpoints", len(endpoints), skipped)
 				return endpoints
 			}
+			noteInvalidExternalMediaEndpoints(raw, nil, "no_valid_urls")
 		}
 	}
 	if raw := strings.TrimSpace(os.Getenv("QUASAR_EXTERNAL_MEDIA_URLS")); raw != "" {
 		token := externalMediaToken()
 		triggers := externalMediaTriggers()
 		endpoints := make([]externalMediaEndpoint, 0, len(raw))
+		skipped := 0
 		for _, part := range splitExternalMediaList(raw) {
 			if endpointURL := strings.TrimSpace(part); endpointURL != "" {
 				endpoints = append(endpoints, externalMediaEndpoint{URL: endpointURL, Token: token, Triggers: triggers})
+			} else {
+				skipped++
 			}
 		}
 		if len(endpoints) > 0 {
+			noteExternalMediaSkipped("urls", skipped)
+			noteValidExternalMediaEndpoints("urls", len(endpoints), skipped)
 			return endpoints
 		}
 	}
 	if endpointURL := externalMediaURL(); endpointURL != "" {
+		noteValidExternalMediaEndpoints("url", 1, 0)
 		return []externalMediaEndpoint{{URL: endpointURL, Token: externalMediaToken(), Triggers: externalMediaTriggers()}}
 	}
 	return nil

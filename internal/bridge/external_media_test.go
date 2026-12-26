@@ -1,8 +1,11 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,6 +26,17 @@ func resetExternalMediaState(t *testing.T) {
 	extMediaPendingMu.Lock()
 	extMediaPending = map[string]externalMediaPendingHit{}
 	extMediaPendingMu.Unlock()
+	extMediaLogMu.Lock()
+	extMediaLastInvalidDigest = [32]byte{}
+	extMediaHasInvalidDigest = false
+	extMediaLastLogSource = ""
+	extMediaLastLogCount = 0
+	extMediaLastLogSkipped = 0
+	extMediaHasLogState = false
+	extMediaHasSkipLog = false
+	extMediaLastSkipSource = ""
+	extMediaLastSkipCount = 0
+	extMediaLogMu.Unlock()
 }
 
 type recordedExternalMedia struct {
@@ -685,5 +699,98 @@ func TestExternalMediaGenerationBumpDuringPlayback(t *testing.T) {
 	}
 	if externalMediaActive(ctx) {
 		t.Fatal("expected no active mark")
+	}
+}
+
+// captureExternalMediaLogs routes slog into a buffer for one test.
+func captureExternalMediaLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	prev, prevOut, prevFlags := slog.Default(), log.Writer(), log.Flags()
+	t.Cleanup(func() {
+		slog.SetDefault(prev)
+		// SetDefault also rewires the log package; undo that explicitly.
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	})
+	logs := &bytes.Buffer{}
+	slog.SetDefault(slog.New(slog.NewJSONHandler(logs, nil)))
+	return logs
+}
+
+func TestExternalMediaInvalidEndpointsWarnsOnceWithoutLeaking(t *testing.T) {
+	resetExternalMediaState(t)
+	logs := captureExternalMediaLogs(t)
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_ENDPOINTS", `[{url:http://127.0.0.1:18105/v1/voice/midi,token:super-secret-value}]`)
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_URLS", "")
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_URL", "")
+
+	for i := 0; i < 2; i++ {
+		if got := externalMediaEndpoints(); len(got) != 0 {
+			t.Fatalf("expected no endpoints, got %d", len(got))
+		}
+	}
+	if n := strings.Count(logs.String(), `"external_media_endpoints_invalid"`); n != 1 {
+		t.Fatalf("expected one warning, got %d", n)
+	}
+	if strings.Contains(logs.String(), "super-secret-value") {
+		t.Fatal("warning leaked the raw value")
+	}
+}
+
+func TestExternalMediaEmptyValidEndpointsWarnsOnce(t *testing.T) {
+	resetExternalMediaState(t)
+	logs := captureExternalMediaLogs(t)
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_ENDPOINTS", `[{"url":"   "}]`)
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_URLS", "")
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_URL", "")
+
+	for i := 0; i < 2; i++ {
+		if got := externalMediaEndpoints(); len(got) != 0 {
+			t.Fatalf("expected no endpoints, got %d", len(got))
+		}
+	}
+	if n := strings.Count(logs.String(), `"external_media_endpoints_invalid"`); n != 1 {
+		t.Fatalf("expected one warning, got %d", n)
+	}
+	if !strings.Contains(logs.String(), `"reason":"no_valid_urls"`) {
+		t.Fatalf("unexpected logs: %s", logs.String())
+	}
+}
+
+func TestExternalMediaValidEndpointsJSONLogsCount(t *testing.T) {
+	resetExternalMediaState(t)
+	logs := captureExternalMediaLogs(t)
+	t.Setenv("COMPANION_MCP_TOKEN", "fake-companion-token")
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_ENDPOINTS", `[{"url":"http://127.0.0.1:18105/v1/voice/midi","token_env":"COMPANION_MCP_TOKEN","stream_prefix":"companion:","triggers":["*"]}]`)
+
+	got := externalMediaEndpoints()
+	if len(got) != 1 || got[0].Token != "fake-companion-token" {
+		t.Fatalf("unexpected endpoints: count=%d", len(got))
+	}
+	if n := LogExternalMediaConfig(); n != 1 {
+		t.Fatalf("expected count 1, got %d", n)
+	}
+	out := logs.String()
+	if strings.Count(out, `"external_media_configured"`) != 1 || !strings.Contains(out, `"count":1`) || !strings.Contains(out, `"source":"endpoints"`) {
+		t.Fatalf("unexpected logs: %s", out)
+	}
+	if strings.Contains(out, "fake-companion-token") {
+		t.Fatal("log leaked a token value")
+	}
+}
+
+func TestExternalMediaValidConfigRearmsInvalidWarning(t *testing.T) {
+	resetExternalMediaState(t)
+	logs := captureExternalMediaLogs(t)
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_URLS", "")
+	t.Setenv("QUASAR_EXTERNAL_MEDIA_URL", "")
+
+	const invalid = `[{url:x}]`
+	for _, raw := range []string{invalid, `[{"url":"http://127.0.0.1:18105/v1/voice/midi"}]`, invalid} {
+		t.Setenv("QUASAR_EXTERNAL_MEDIA_ENDPOINTS", raw)
+		externalMediaEndpoints()
+	}
+	if n := strings.Count(logs.String(), `"external_media_endpoints_invalid"`); n != 2 {
+		t.Fatalf("expected two warnings, got %d", n)
 	}
 }
