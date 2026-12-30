@@ -62,3 +62,11 @@ func TestChatGPTCredentialsChangeRequiresRestart(t *testing.T) {
 		t.Fatalf("changed account silently reloaded: %v", err)
 	}
 }
+
+func TestVoiceWebSearchIsOptIn(t *testing.T) {
+	for _, extra := range []string{`"llm_api":"chatgpt","assistant_tools":{"timezone":""}`, `"llm_api":"chatgpt","assistant_tools":{"web":false}`, `"llm_api":"responses"`} {
+		if _, err := readConfig(configFile(t, `{"prefer_llm":true,"voice_web_search_city":"Example",`+extra+`}`)); err == nil {
+			t.Fatalf("invalid search config accepted: %s", extra)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -238,6 +239,177 @@ func TestDialogueContextDefaultsAndValidation(t *testing.T) {
 	if _, err := readConfig(configFile(t, `{"mode":"observe","dialogue_context":{"max_turns":0}}`)); err == nil {
 		t.Fatal("invalid dialogue limit accepted")
 	}
+}
+
+func TestReadConfigStationProfileAndInbox(t *testing.T) {
+	t.Run("speaker_profile empty", func(t *testing.T) {
+		cfg, err := readConfig(configFile(t, `{"speaker_profile":""}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.SpeakerProfile != "" {
+			t.Fatalf("speaker_profile=%q, want empty", cfg.SpeakerProfile)
+		}
+	})
+	t.Run("speaker_profile default", func(t *testing.T) {
+		cfg, err := readConfig(configFile(t, `{"speaker_profile":"default"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.SpeakerProfile != "default" {
+			t.Fatalf("speaker_profile=%q, want default", cfg.SpeakerProfile)
+		}
+	})
+	t.Run("speaker_profile midi", func(t *testing.T) {
+		cfg, err := readConfig(configFile(t, `{"speaker_profile":"midi"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.SpeakerProfile != "midi" {
+			t.Fatalf("speaker_profile=%q, want midi", cfg.SpeakerProfile)
+		}
+	})
+	t.Run("speaker_profile plum", func(t *testing.T) {
+		cfg, err := readConfig(configFile(t, `{"speaker_profile":"plum"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.SpeakerProfile != "plum" {
+			t.Fatalf("speaker_profile=%q, want plum", cfg.SpeakerProfile)
+		}
+	})
+	t.Run("speaker_profile invalid other", func(t *testing.T) {
+		if _, err := readConfig(configFile(t, `{"speaker_profile":"other"}`)); err == nil {
+			t.Fatal("invalid speaker_profile accepted")
+		}
+	})
+	t.Run("speaker_profile invalid 1", func(t *testing.T) {
+		if _, err := readConfig(configFile(t, `{"speaker_profile":"1"}`)); err == nil {
+			t.Fatal("invalid speaker_profile accepted")
+		}
+	})
+	t.Run("inbox_dir valid", func(t *testing.T) {
+		cfg, err := readConfig(configFile(t, `{"inbox_dir":"/data/opt/quasar-bridge/private/"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.InboxDir != "/data/opt/quasar-bridge/private" {
+			t.Fatalf("inbox_dir=%q, want /data/opt/quasar-bridge/private", cfg.InboxDir)
+		}
+	})
+	t.Run("inbox_dir relative", func(t *testing.T) {
+		if _, err := readConfig(configFile(t, `{"inbox_dir":"relative/path"}`)); err == nil {
+			t.Fatal("relative inbox_dir accepted")
+		}
+	})
+	t.Run("inbox_dir root", func(t *testing.T) {
+		if _, err := readConfig(configFile(t, `{"inbox_dir":"/"}`)); err == nil {
+			t.Fatal("root inbox_dir accepted")
+		}
+	})
+	t.Run("inbox_dir newline", func(t *testing.T) {
+		if _, err := readConfig(configFile(t, "{\"inbox_dir\":\"/tmp/bad\\npath\"}")); err == nil {
+			t.Fatal("inbox_dir with newline accepted")
+		}
+	})
+	t.Run("env overrides", func(t *testing.T) {
+		t.Setenv("QUASAR_SPEAKER_PROFILE", "midi")
+		t.Setenv("QUASAR_INBOX_DIR", "/data/opt/env-inbox")
+		t.Setenv("QUASAR_VOICE_WEB_SEARCH_TV_URL", "https://tv.example.invalid/{channel}/{date}")
+		cfg, err := readConfig(configFile(t, `{"voice_web_search_city":"Example","prefer_llm":true,"llm_api":"chatgpt","assistant_tools":{"web":true,"timezone":"UTC"}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.SpeakerProfile != "midi" {
+			t.Fatalf("env speaker_profile=%q, want midi", cfg.SpeakerProfile)
+		}
+		if cfg.InboxDir != "/data/opt/env-inbox" {
+			t.Fatalf("env inbox_dir=%q, want /data/opt/env-inbox", cfg.InboxDir)
+		}
+		if cfg.VoiceWebSearchTVURL != "https://tv.example.invalid/{channel}/{date}" {
+			t.Fatalf("env tv_url=%q", cfg.VoiceWebSearchTVURL)
+		}
+	})
+	t.Run("tv_url valid", func(t *testing.T) {
+		cfg, err := readConfig(configFile(t, `{"voice_web_search_city":"Example","voice_web_search_tv_url":"https://tv.example.invalid/{channel}/{date}","prefer_llm":true,"llm_api":"chatgpt","assistant_tools":{"web":true,"timezone":"UTC"}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.VoiceWebSearchTVURL != "https://tv.example.invalid/{channel}/{date}" {
+			t.Fatalf("tv_url=%q", cfg.VoiceWebSearchTVURL)
+		}
+	})
+	t.Run("tv_url missing city", func(t *testing.T) {
+		if _, err := readConfig(configFile(t, `{"voice_web_search_tv_url":"https://tv.example.invalid/{channel}/{date}","prefer_llm":true,"llm_api":"chatgpt","assistant_tools":{"web":true,"timezone":"UTC"}}`)); err == nil {
+			t.Fatal("tv_url without city accepted")
+		}
+	})
+	t.Run("tv_url http scheme", func(t *testing.T) {
+		if _, err := readConfig(configFile(t, `{"voice_web_search_city":"Example","voice_web_search_tv_url":"http://tv.example.invalid/{channel}/{date}","prefer_llm":true,"llm_api":"chatgpt","assistant_tools":{"web":true,"timezone":"UTC"}}`)); err == nil {
+			t.Fatal("http tv_url accepted")
+		}
+	})
+	t.Run("tv_url missing channel", func(t *testing.T) {
+		if _, err := readConfig(configFile(t, `{"voice_web_search_city":"Example","voice_web_search_tv_url":"https://tv.example.invalid/{date}","prefer_llm":true,"llm_api":"chatgpt","assistant_tools":{"web":true,"timezone":"UTC"}}`)); err == nil {
+			t.Fatal("tv_url without channel accepted")
+		}
+	})
+	t.Run("tv_url missing date", func(t *testing.T) {
+		if _, err := readConfig(configFile(t, `{"voice_web_search_city":"Example","voice_web_search_tv_url":"https://tv.example.invalid/{channel}","prefer_llm":true,"llm_api":"chatgpt","assistant_tools":{"web":true,"timezone":"UTC"}}`)); err == nil {
+			t.Fatal("tv_url without date accepted")
+		}
+	})
+	t.Run("tv_url whitespace", func(t *testing.T) {
+		if _, err := readConfig(configFile(t, `{"voice_web_search_city":"Example","voice_web_search_tv_url":"https://tv.example.invalid/ {channel}/{date}","prefer_llm":true,"llm_api":"chatgpt","assistant_tools":{"web":true,"timezone":"UTC"}}`)); err == nil {
+			t.Fatal("tv_url with whitespace accepted")
+		}
+	})
+	t.Run("tv_url credentials", func(t *testing.T) {
+		if _, err := readConfig(configFile(t, `{"voice_web_search_city":"Example","voice_web_search_tv_url":"https://user:pass@tv.example.invalid/{channel}/{date}","prefer_llm":true,"llm_api":"chatgpt","assistant_tools":{"web":true,"timezone":"UTC"}}`)); err == nil {
+			t.Fatal("tv_url with credentials accepted")
+		}
+	})
+	t.Run("inbox_dir NUL", func(t *testing.T) {
+		if _, err := readConfig(configFile(t, `{"inbox_dir":"/tmp/bad\u0000path"}`)); err == nil {
+			t.Fatal("inbox_dir with NUL accepted")
+		}
+	})
+	for _, tc := range []struct{ name, city string }{
+		{"control", `Exa\u0001mple`},
+		{"line separator", `Exa\u2028mple`},
+	} {
+		t.Run("city "+tc.name, func(t *testing.T) {
+			body := `{"voice_web_search_city":"` + tc.city + `","prefer_llm":true,"llm_api":"chatgpt","assistant_tools":{"web":true,"timezone":"UTC"}}`
+			if _, err := readConfig(configFile(t, body)); err == nil {
+				t.Fatal("unsafe voice_web_search_city accepted")
+			}
+		})
+	}
+	t.Run("tv_url NBSP", func(t *testing.T) {
+		if _, err := readConfig(configFile(t, `{"voice_web_search_city":"Example","voice_web_search_tv_url":"https://tv.example.invalid/\u00a0{channel}/{date}","prefer_llm":true,"llm_api":"chatgpt","assistant_tools":{"web":true,"timezone":"UTC"}}`)); err == nil {
+			t.Fatal("tv_url with NBSP accepted")
+		}
+	})
+	t.Run("resolveSpeakerProfile matrix", func(t *testing.T) {
+		for _, tc := range []struct {
+			cfgProfile  string
+			ldflagsMidi string
+			want        string
+		}{
+			{"plum", "1", "plum"},
+			{"default", "plum", "default"},
+			{"", "1", "midi"},
+			{"", "midi", "midi"},
+			{"", "plum", "plum"},
+			{"", "", "default"},
+		} {
+			t.Run(fmt.Sprintf("%s_%s", tc.cfgProfile, tc.ldflagsMidi), func(t *testing.T) {
+				if got := resolveSpeakerProfile(tc.cfgProfile, tc.ldflagsMidi); got != tc.want {
+					t.Fatalf("resolveSpeakerProfile(%q, %q)=%q, want %q", tc.cfgProfile, tc.ldflagsMidi, got, tc.want)
+				}
+			})
+		}
+	})
 }
 
 func TestMCPExampleAndUnknownConfiguration(t *testing.T) {

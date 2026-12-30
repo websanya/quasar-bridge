@@ -26,12 +26,17 @@ import (
 	"github.com/skrashevich/quasar-bridge/internal/chatgpt"
 	"github.com/skrashevich/quasar-bridge/internal/dialogue"
 	"github.com/skrashevich/quasar-bridge/internal/home"
+	"github.com/skrashevich/quasar-bridge/internal/inbox"
 	"github.com/skrashevich/quasar-bridge/internal/journal"
 	"github.com/skrashevich/quasar-bridge/internal/llm"
 	"github.com/skrashevich/quasar-bridge/internal/update"
 	"github.com/skrashevich/quasar-bridge/internal/wire"
 	"github.com/skrashevich/quasar-bridge/internal/yandex"
 )
+
+// Enabled only in the station-specific build.
+var midiSpeech string
+var stationInbox string
 
 func main() {
 	version := flag.Bool("v", false, "print version and exit")
@@ -70,6 +75,11 @@ func main() {
 	if err != nil {
 		slog.Error("configuration rejected", "error", err)
 		os.Exit(1)
+	}
+	speakerProfile := resolveSpeakerProfile(cfg.SpeakerProfile, midiSpeech)
+	inboxDir := cfg.InboxDir
+	if inboxDir == "" {
+		inboxDir = stationInbox
 	}
 
 	diagnostics := 0
@@ -207,7 +217,17 @@ func main() {
 	}}
 	logs := new(journal.Writer)
 	lc := newLLMClient(cfg, os.Getenv("QUASAR_LLM_API_KEY"))
-	engine := &bridge.Engine{LLM: lc, SystemPrompt: cfg.LLMSystemPrompt, Dialogue: dialogue.New(cfg.DialogueContext), StripPrefixes: cfg.LLMStripPrefixes, TTSMarkup: cfg.LLMTTSMarkup}
+	engine := &bridge.Engine{PreferLLM: cfg.PreferLLM, LLM: lc, SystemPrompt: cfg.LLMSystemPrompt, Dialogue: dialogue.New(cfg.DialogueContext), StripPrefixes: cfg.LLMStripPrefixes, TTSMarkup: cfg.LLMTTSMarkup}
+	if cfg.VoiceWebSearchCity != "" {
+		zone, err := time.LoadLocation(cfg.AssistantTools.Timezone)
+		if err != nil {
+			slog.Error("invalid web search timezone")
+			os.Exit(1)
+		}
+		engine.VoiceSearch = &bridge.VoiceSearch{City: cfg.VoiceWebSearchCity, Zone: zone, TVURL: cfg.VoiceWebSearchTVURL}
+	}
+	// Log the resolved external media chain once for normal daemon startup.
+	bridge.LogExternalMediaConfig()
 	// Recovery is a direct command path, independent of assistant tool settings
 	// and of the availability of either the classifier or the dialogue model.
 	engine.Recovery = func(ctx context.Context, action string) (string, error) {
@@ -302,6 +322,9 @@ func main() {
 		if airPlay != nil {
 			tools.AirPlay = airPlay
 		}
+		if cfg.PreferLLM && cfg.Mode == "hybrid" && *query == "" && *route == "" && !*check {
+			tools.StartNewsCache(ctx)
+		}
 		engine.Music = tools
 		engine.Assistant = &assistant.Agent{Client: lc, Tools: tools, SystemPrompt: cfg.AssistantTools.SystemPrompt, MaxRounds: cfg.AssistantTools.MaxRounds, MaxCalls: cfg.AssistantTools.MaxCalls}
 	}
@@ -351,6 +374,29 @@ func main() {
 	}
 	defer logs.Close()
 	proxy.Journal = logs
+	slog.Info("station_profile", "speaker_profile", speakerProfile, "inbox_configured", inboxDir != "")
+	if inboxDir != "" && !(cfg.Mode == "hybrid" && cfg.PreferLLM && cfg.LLMAPI == "chatgpt") {
+		slog.Warn("inbox_dir_ignored", "mode", cfg.Mode)
+	}
+	if inboxDir != "" && cfg.Mode == "hybrid" && cfg.PreferLLM && cfg.LLMAPI == "chatgpt" {
+		ic, err := inbox.LoadConfig(inboxDir + "/panel.json")
+		if err != nil {
+			slog.Warn("inbox_config_rejected")
+		} else if box, err := inbox.Open(ctx, inboxDir, engine.BackgroundLookup, inbox.Hint); err != nil {
+			slog.Error("inbox_storage_unavailable")
+		} else {
+			defer box.Close()
+			engine.Inbox = &bridge.VoiceInbox{Box: box}
+			handler := box.Handler(ic, update.Version, bridge.AllowPanelCommand, logs.LogHandler())
+			if prefs, err := bridge.OpenPreferences(inboxDir, cfg.ListenAfterReply, speakerProfile); err == nil {
+				engine.Preferences = prefs
+				handler = box.Handler(ic, update.Version, bridge.AllowPanelCommand, logs.LogHandler(), prefs)
+			} else {
+				slog.Warn("station_preferences_unavailable")
+			}
+			go inbox.Serve(ctx, ic, handler)
+		}
+	}
 	if cfg.Mode == "hybrid" {
 		if hc != nil && cfg.HomeWarmArea != "" {
 			warmCtx, warmCancel := context.WithCancel(context.Background())
@@ -372,8 +418,16 @@ func main() {
 
 		proxy.NewSession = func(ctx context.Context, up, down bridge.Sender) bridge.Session {
 			n := bridge.NewNative(ctx, up, down, engine)
+			if speakerProfile == "plum" {
+				n.EnablePlumSpeech()
+			} else if speakerProfile == "midi" {
+				n.EnableMidiSpeech()
+			}
+			if cfg.PreferLLM && cfg.LLMAPI == "chatgpt" {
+				n.VoiceModel = configuration.activeModel
+			}
 			n.GateText = false
-			n.ShouldListen = cfg.ListenAfterReply
+			n.ShouldListen = cfg.ListenAfterReply || engine.Preferences != nil
 			if cfg.LocalProgress.Enabled {
 				n.ProgressAfter = time.Duration(cfg.LocalProgress.AfterMS) * time.Millisecond
 				n.ProgressInterval = time.Duration(cfg.LocalProgress.IntervalMS) * time.Millisecond

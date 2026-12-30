@@ -80,6 +80,36 @@ func TestDiagnosticAPIValidatesBeforeSavingAndKeepsApplySeparate(t *testing.T) {
 	}
 }
 
+func TestQueryDisconnectPreservesBackendFailures(t *testing.T) {
+	for _, tc := range []struct {
+		err        error
+		disconnect bool
+		want       int
+	}{
+		{context.Canceled, true, 0}, {context.Canceled, false, 502}, {context.DeadlineExceeded, false, 504}, {errors.New("backend"), false, 502},
+		{errors.New("backend"), true, 0},
+	} {
+		parent, cancel := context.WithCancel(t.Context())
+		e := &bridge.Engine{PreferLLM: true, LLM: diagnosticCompleter(func(context.Context, []llm.Message, bool) (string, error) {
+			if tc.disconnect {
+				cancel()
+			}
+			return "", tc.err
+		})}
+		mux := http.NewServeMux()
+		registerDiagnosticsAPI(mux, diagnosticControl{Engine: e})
+		r := httptest.NewRequestWithContext(parent, "POST", "http://localhost:18443/diagnostics/api/query", strings.NewReader(`{"text":"Как дела"}`))
+		r.RemoteAddr = "127.0.0.1:12345"
+		r.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, r)
+		cancel()
+		if tc.want == 0 && rec.Body.Len() != 0 || tc.want != 0 && rec.Code != tc.want {
+			t.Fatalf("err=%v disconnected=%t response=%d", tc.err, tc.disconnect, rec.Code)
+		}
+	}
+}
+
 func TestDiagnosticAPIPreviewDoesNotExecuteAndQueryIsBounded(t *testing.T) {
 	c := configurationFixture(t, `{"mode":"hybrid","llm_base_url":"http://127.0.0.1:1/v1","llm_model":"fixture","airplay":{"disabled":true},"routing":{"rules":[],"default_route":"llm"}}`)
 	started, finish := make(chan struct{}), make(chan struct{})

@@ -7,8 +7,10 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/skrashevich/quasar-bridge/internal/assistant"
 	"github.com/skrashevich/quasar-bridge/internal/bridge"
@@ -30,32 +32,37 @@ type diagnosticsConfig struct {
 }
 
 type config struct {
-	AirPlay            airPlayConfig        `json:"airplay"`
-	Diagnostics        diagnosticsConfig    `json:"diagnostics"`
-	DialogueContext    dialogue.Config      `json:"dialogue_context"`
-	LocalProgress      progressConfig       `json:"local_progress"`
-	AssistantTools     assistant.Config     `json:"assistant_tools"`
-	ConversationLog    journal.Config       `json:"conversation_log"`
-	Listen             string               `json:"listen"`
-	Upstream           string               `json:"upstream"`
-	TLSCert            string               `json:"tls_cert"`
-	TLSKey             string               `json:"tls_key"`
-	AllowedIPs         []string             `json:"allowed_ips"`
-	Mode               string               `json:"mode"`
-	LLMBaseURL         string               `json:"llm_base_url"`
-	LLMSystemPrompt    string               `json:"llm_system_prompt,omitempty"`
-	LLMModel           string               `json:"llm_model"`
-	LLMAPI             string               `json:"llm_api"`
-	LLMChatGPTAuthFile string               `json:"llm_chatgpt_auth_file"`
-	LLMReasoningEffort string               `json:"llm_reasoning_effort"`
-	LLMMaxOutputTokens int                  `json:"llm_max_output_tokens"`
-	LLMHostedTools     []string             `json:"llm_hosted_tools"`
-	LLMChatParameters  map[string]any       `json:"llm_chat_parameters"`
-	LLMStripPrefixes   []string             `json:"llm_strip_prefixes"`
-	LLMTTSMarkup       bool                 `json:"llm_tts_markup"`
-	HomeWarmArea       string               `json:"home_warm_area"`
-	ListenAfterReply   bool                 `json:"listen_after_reply"`
-	Routing            bridge.RoutingConfig `json:"routing"`
+	VoiceWebSearchCity  string               `json:"voice_web_search_city,omitempty"`
+	PreferLLM           bool                 `json:"prefer_llm,omitempty"`
+	AirPlay             airPlayConfig        `json:"airplay"`
+	Diagnostics         diagnosticsConfig    `json:"diagnostics"`
+	DialogueContext     dialogue.Config      `json:"dialogue_context"`
+	LocalProgress       progressConfig       `json:"local_progress"`
+	AssistantTools      assistant.Config     `json:"assistant_tools"`
+	ConversationLog     journal.Config       `json:"conversation_log"`
+	Listen              string               `json:"listen"`
+	Upstream            string               `json:"upstream"`
+	TLSCert             string               `json:"tls_cert"`
+	TLSKey              string               `json:"tls_key"`
+	AllowedIPs          []string             `json:"allowed_ips"`
+	Mode                string               `json:"mode"`
+	LLMBaseURL          string               `json:"llm_base_url"`
+	LLMSystemPrompt     string               `json:"llm_system_prompt,omitempty"`
+	LLMModel            string               `json:"llm_model"`
+	LLMAPI              string               `json:"llm_api"`
+	LLMChatGPTAuthFile  string               `json:"llm_chatgpt_auth_file"`
+	LLMReasoningEffort  string               `json:"llm_reasoning_effort"`
+	LLMMaxOutputTokens  int                  `json:"llm_max_output_tokens"`
+	LLMHostedTools      []string             `json:"llm_hosted_tools"`
+	LLMChatParameters   map[string]any       `json:"llm_chat_parameters"`
+	LLMStripPrefixes    []string             `json:"llm_strip_prefixes"`
+	LLMTTSMarkup        bool                 `json:"llm_tts_markup"`
+	HomeWarmArea        string               `json:"home_warm_area"`
+	ListenAfterReply    bool                 `json:"listen_after_reply"`
+	Routing             bridge.RoutingConfig `json:"routing"`
+	SpeakerProfile      string               `json:"speaker_profile,omitempty"`
+	InboxDir            string               `json:"inbox_dir,omitempty"`
+	VoiceWebSearchTVURL string               `json:"voice_web_search_tv_url,omitempty"`
 }
 
 func readConfig(path string) (config, error) {
@@ -84,7 +91,10 @@ func parseConfig(raw []byte, modelOptional bool) (config, error) {
 		"QUASAR_LLM_SYSTEM_PROMPT": &cfg.LLMSystemPrompt,
 		"QUASAR_LLM_MODEL":         &cfg.LLMModel, "QUASAR_HOME_WARM_AREA": &cfg.HomeWarmArea,
 		"QUASAR_LLM_API": &cfg.LLMAPI, "QUASAR_LLM_REASONING_EFFORT": &cfg.LLMReasoningEffort,
-		"QUASAR_LLM_CHATGPT_AUTH_FILE": &cfg.LLMChatGPTAuthFile,
+		"QUASAR_LLM_CHATGPT_AUTH_FILE":   &cfg.LLMChatGPTAuthFile,
+		"QUASAR_SPEAKER_PROFILE":         &cfg.SpeakerProfile,
+		"QUASAR_INBOX_DIR":               &cfg.InboxDir,
+		"QUASAR_VOICE_WEB_SEARCH_TV_URL": &cfg.VoiceWebSearchTVURL,
 	} {
 		if value, ok := os.LookupEnv(name); ok {
 			*target = value
@@ -136,6 +146,34 @@ func parseConfig(raw []byte, modelOptional bool) (config, error) {
 				return cfg, err
 			}
 			cfg.LLMChatGPTAuthFile = path
+		}
+	}
+	if cfg.VoiceWebSearchCity != "" && (!cfg.PreferLLM || cfg.LLMAPI != "chatgpt" || strings.TrimSpace(cfg.AssistantTools.Timezone) == "" || !cfg.AssistantTools.Web || strings.TrimSpace(cfg.VoiceWebSearchCity) == "" || len(cfg.VoiceWebSearchCity) > 128 || strings.ContainsAny(cfg.VoiceWebSearchCity, "\r\n") || hasControlOrLineSep(cfg.VoiceWebSearchCity)) {
+		return cfg, errors.New("voice_web_search_city requires a city, timezone, web access, prefer_llm and ChatGPT")
+	}
+	if cfg.SpeakerProfile != "" && cfg.SpeakerProfile != "default" && cfg.SpeakerProfile != "midi" && cfg.SpeakerProfile != "plum" {
+		return cfg, errors.New("speaker_profile must be default, midi or plum")
+	}
+	if cfg.InboxDir != "" {
+		if len(cfg.InboxDir) > 512 || strings.ContainsAny(cfg.InboxDir, "\r\n") || hasControlOrLineSep(cfg.InboxDir) || !strings.HasPrefix(cfg.InboxDir, "/") {
+			return cfg, errors.New("inbox_dir must be an absolute path up to 512 bytes")
+		}
+		cleaned := filepath.Clean(cfg.InboxDir)
+		if cleaned == "/" {
+			return cfg, errors.New("inbox_dir must not be the filesystem root")
+		}
+		cfg.InboxDir = cleaned
+	}
+	if cfg.VoiceWebSearchTVURL != "" {
+		if cfg.VoiceWebSearchCity == "" || len(cfg.VoiceWebSearchTVURL) > 256 || hasSpaceOrControl(cfg.VoiceWebSearchTVURL) {
+			return cfg, errors.New("voice_web_search_tv_url requires a city, at most 256 bytes and no whitespace")
+		}
+		u, err := url.Parse(cfg.VoiceWebSearchTVURL)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+			return cfg, errors.New("voice_web_search_tv_url must be a valid https URL without credentials or fragment")
+		}
+		if !strings.Contains(cfg.VoiceWebSearchTVURL, "{channel}") || !strings.Contains(cfg.VoiceWebSearchTVURL, "{date}") {
+			return cfg, errors.New("voice_web_search_tv_url must contain {channel} and {date} placeholders")
 		}
 	}
 	if len(cfg.LLMChatParameters) == 0 {
@@ -231,6 +269,38 @@ func parseConfig(raw []byte, modelOptional bool) (config, error) {
 	}
 	return cfg, nil
 }
+func resolveSpeakerProfile(cfgProfile, ldflagsMidiSpeech string) string {
+	if cfgProfile != "" {
+		return cfgProfile
+	}
+	switch strings.TrimSpace(ldflagsMidiSpeech) {
+	case "1", "midi":
+		return "midi"
+	case "plum":
+		return "plum"
+	default:
+		return "default"
+	}
+}
+
+func hasControlOrLineSep(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSpaceOrControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func validEndpoint(raw string, schemes ...string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" {

@@ -243,6 +243,10 @@ func registerDiagnosticsAPI(mux *http.ServeMux, control diagnosticControl) {
 		}
 		result, err := resolveQuery(ctx, control.Engine, control.MusicQueue, request.Text, askYandex)
 		if err != nil {
+			if errors.Is(r.Context().Err(), context.Canceled) && errors.Is(err, context.Canceled) {
+				slog.Debug("diagnostic_query_canceled", "route", result.Route)
+				return
+			}
 			status := http.StatusBadGateway
 			if errors.Is(err, context.DeadlineExceeded) {
 				status = http.StatusGatewayTimeout
