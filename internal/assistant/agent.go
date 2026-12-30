@@ -193,7 +193,15 @@ func (a *Agent) execute(ctx context.Context, call llm.ToolCall, historyRead *boo
 		*historyRead = true
 	}
 	if err != nil {
-		result = map[string]string{"error": err.Error()}
+		reason := err.Error()
+		if strings.HasPrefix(call.Function.Name, "mcp__") {
+			reason = toolErrorClass(err)
+			switch reason {
+			case "transport", "timeout", "canceled":
+				reason += ". Completion unknown. Do not retry."
+			}
+		}
+		result = map[string]string{"error": reason}
 	}
 	raw, encodeErr := json.Marshal(result)
 	if encodeErr != nil {
@@ -205,7 +213,9 @@ func (a *Agent) execute(ctx context.Context, call llm.ToolCall, historyRead *boo
 			name = call.Function.Name
 		}
 	}
-	slog.Info("assistant_tool", "tool", name, "phase", phase, "ok", err == nil, "elapsed_ms", time.Since(start).Milliseconds())
+	class, elapsed := toolErrorClass(err), time.Since(start)
+	tag := llm.ReportToolResult(ctx, class, elapsed)
+	slog.Info("assistant_tool", "tool", name, "phase", phase, "ok", err == nil, "elapsed_ms", elapsed.Milliseconds(), "error_class", class, "request", tag)
 	return llm.Message{Role: "tool", ToolCallID: call.ID, Content: string(raw)}, nil
 }
 

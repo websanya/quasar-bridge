@@ -22,6 +22,7 @@ type BridgeUpdater interface {
 }
 
 type Tools struct {
+	news          *digestCache
 	Updater       BridgeUpdater
 	Config        Config
 	JournalConfig func() journal.Config

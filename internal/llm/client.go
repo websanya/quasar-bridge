@@ -24,7 +24,9 @@ type Message struct {
 	ExtraContent jsontext.Value `json:"extra_content,omitempty"`
 	// Preserve reasoning and other Responses items only for this tool loop.
 	// They are deliberately absent from the Chat Completions wire format.
-	responseOutput []jsontext.Value
+	responseOutput                   []jsontext.Value
+	searchAttempted, searchCompleted bool
+	searchCalls                      int
 }
 type ToolCall struct {
 	ID       string       `json:"id"`
@@ -144,6 +146,9 @@ func (c *Client) chat(ctx context.Context, messages []Message, structured bool, 
 		if err := ValidateAnswer(m.Content); err != nil {
 			return Message{}, err
 		}
+		if v := voiceTurn(ctx); v != nil && c.API == "chatgpt" {
+			v.Answered.Store(true)
+		}
 	}
 	return m, nil
 }
@@ -250,6 +255,13 @@ func (c *Client) post(ctx context.Context, path string, request any) ([]byte, er
 		clone.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		hc = &clone
 	}
+	var speech *speechStream
+	if v := voiceTurn(ctx); v != nil && c.API == "chatgpt" {
+		v.Started.Store(true)
+		if ctx.Value(plainSpeechKey{}) == true && v.Prefixes != nil {
+			speech = &speechStream{turn: v}
+		}
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -265,7 +277,8 @@ func (c *Client) post(ctx context.Context, path string, request any) ([]byte, er
 		return nil, llmHTTPError(resp)
 	}
 	if c.API == "chatgpt" {
-		data, err := readResponseStream(resp.Body)
+		web, _ := ctx.Value(webTurnKey{}).(*WebTurn)
+		data, err := readStreamEvents(resp.Body, speech, web)
 		if err != nil && ctx.Err() != nil {
 			return nil, fmt.Errorf("LLM transport: %w", ctx.Err())
 		}

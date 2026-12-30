@@ -159,6 +159,7 @@ func (s *Store) CommitRetry(ctx context.Context, ticket Ticket, answer string) b
 	e := s.entries[ticket.key]
 	turns := slices.Clone(ticket.replay.turns)
 	turns[len(turns)-1].answer = answer
+	turns[len(turns)-1].public = false
 	e.turns = s.trimReplay(turns)
 	e.retryAnswered = true
 	e.pending = false

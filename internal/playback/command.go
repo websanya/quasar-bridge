@@ -28,7 +28,7 @@ func Command(text string) string {
 	}, text))
 	text = strings.ReplaceAll(text, "ё", "е")
 	words := strings.Fields(text)
-	if len(words) > 0 && words[0] == "алиса" {
+	if len(words) > 0 && (words[0] == "алиса" || words[0] == "яндекс") {
 		words = words[1:]
 	}
 	if len(words) > 0 && words[0] == "пожалуйста" {

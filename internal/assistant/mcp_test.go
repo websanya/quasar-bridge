@@ -176,7 +176,7 @@ func TestMCPDiscoveryAndCallsOverHTTPAndSSE(t *testing.T) {
 				t.Fatal("duplicate side effect")
 			}
 			for range 2 {
-				if _, err := tools.Call(t.Context(), defs[1].Function.Name, `{}`); err == nil || !strings.Contains(err.Error(), "fixture failure") {
+				if result, err := tools.Call(t.Context(), defs[1].Function.Name, `{}`); result != nil || err == nil || err.Error() != "tool_rejected" {
 					t.Fatal("MCP isError lost", err)
 				}
 			}

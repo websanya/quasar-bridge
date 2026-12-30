@@ -1,6 +1,8 @@
 package wire
 
 import (
+	"bytes"
+
 	speechkit "github.com/skrashevich/quasar-go-genproto/proto/alice/cuttlefish/library/speechkit_proto"
 	client "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/client"
 	server "github.com/skrashevich/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/server"
@@ -16,15 +18,17 @@ const (
 )
 
 type Frame struct {
-	Raw    []byte
-	Prefix []byte
-	Client *client.TClientMessage
-	Server *server.TServerMessage
-	Legacy *speechkit.TSpeechkitMessage
+	Raw      []byte
+	Prefix   []byte
+	Client   *client.TClientMessage
+	Server   *server.TServerMessage
+	Legacy   *speechkit.TSpeechkitMessage
+	VinsJSON bool
+	VinsKind string
 }
 
 func Decode(data []byte, d Direction) Frame {
-	if len(data) > 4 && string(data[:4]) == "AAPI" {
+	if len(data) > 4 && (string(data[:4]) == "AAPI" || string(data[:4]) == "PTBF") {
 		f := decodeBare(data[4:], d)
 		if f.Kind() != "opaque" {
 			f.Raw = data
@@ -65,6 +69,14 @@ func decodeBare(data []byte, d Direction) Frame {
 	var legacy speechkit.TSpeechkitMessage
 	if proto.Unmarshal(data, &legacy) == nil && legacy.GetHeader().GetName() != "" && legacy.GetPayload().GetTypeUrl() != "" {
 		f.Legacy = &legacy
+		if d == ClientToServer {
+			populateLegacyClient(&f)
+		}
+	}
+	if f.Client == nil && f.Server == nil && f.Legacy == nil {
+		if trimmed := bytes.TrimSpace(data); len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
+			return decodeVinsJSON(data, trimmed, d)
+		}
 	}
 	return f
 }
@@ -80,6 +92,9 @@ func eventName(m proto.Message) string {
 	return ""
 }
 func (f Frame) Kind() string {
+	if f.Legacy != nil {
+		return f.Legacy.GetHeader().GetName()
+	}
 	if f.Client != nil {
 		if e := f.Client.GetEvent(); e != nil {
 			return eventName(e)
@@ -92,8 +107,8 @@ func (f Frame) Kind() string {
 		}
 		return "StreamControl"
 	}
-	if f.Legacy != nil {
-		return f.Legacy.GetHeader().GetName()
+	if f.VinsJSON && f.VinsKind != "" {
+		return f.VinsKind
 	}
 	return "opaque"
 }
@@ -108,14 +123,17 @@ func (f Frame) Marshal() ([]byte, error) {
 	return data, nil
 }
 func (f Frame) marshalBare() ([]byte, error) {
+	if f.VinsJSON {
+		return f.marshalVinsJSON()
+	}
+	if f.Legacy != nil {
+		return proto.Marshal(f.Legacy)
+	}
 	if f.Client != nil {
 		return proto.Marshal(f.Client)
 	}
 	if f.Server != nil {
 		return proto.Marshal(f.Server)
-	}
-	if f.Legacy != nil {
-		return proto.Marshal(f.Legacy)
 	}
 	return f.Raw, nil
 }

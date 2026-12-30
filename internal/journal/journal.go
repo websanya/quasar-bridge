@@ -33,17 +33,27 @@ func (c Config) Validate() error {
 }
 
 type Event struct {
-	Time      time.Time `json:"time"`
-	Session   string    `json:"session,omitempty"`
-	Request   string    `json:"request,omitempty"`
-	Event     string    `json:"event"`
-	Kind      string    `json:"kind,omitempty"`
-	Route     string    `json:"route,omitempty"`
-	Text      string    `json:"text,omitempty"`
-	Speech    string    `json:"speech,omitempty"`
-	Delivered bool      `json:"delivered"`
-	ElapsedMS int64     `json:"elapsed_ms,omitempty"`
-	Truncated bool      `json:"truncated,omitempty"`
+	Phase           string    `json:"phase,omitempty"`
+	DurationMS      int64     `json:"duration_ms,omitempty"`
+	Reason          string    `json:"reason,omitempty"`
+	Playback        string    `json:"playback,omitempty"`
+	PlaybackStarted bool      `json:"playback_started,omitempty"`
+	PlaybackEnded   bool      `json:"playback_ended,omitempty"`
+	ErrorClass      string    `json:"error_class,omitempty"`
+	InputSource     string    `json:"input_source,omitempty"`
+	Previous        string    `json:"previous,omitempty"`
+	ListenRequested bool      `json:"listen_requested,omitempty"`
+	Time            time.Time `json:"time"`
+	Session         string    `json:"session,omitempty"`
+	Request         string    `json:"request,omitempty"`
+	Event           string    `json:"event"`
+	Kind            string    `json:"kind,omitempty"`
+	Route           string    `json:"route,omitempty"`
+	Text            string    `json:"text,omitempty"`
+	Speech          string    `json:"speech,omitempty"`
+	Delivered       bool      `json:"delivered"`
+	ElapsedMS       int64     `json:"elapsed_ms,omitempty"`
+	Truncated       bool      `json:"truncated,omitempty"`
 }
 type Writer struct {
 	mu       sync.Mutex

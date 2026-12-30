@@ -16,6 +16,12 @@ const maxStreamBytes = 2 << 20
 // readResponseStream releases output only after the terminal response. Some
 // providers omit its output array, so retain completed items, never deltas.
 func readResponseStream(body io.Reader) ([]byte, error) {
+	return readSpeechStream(body, nil)
+}
+func readSpeechStream(body io.Reader, speech *speechStream) ([]byte, error) {
+	return readStreamEvents(body, speech, nil)
+}
+func readStreamEvents(body io.Reader, speech *speechStream, web *WebTurn) ([]byte, error) {
 	limited := &io.LimitedReader{R: body, N: maxStreamBytes + 1}
 	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 4096), maxStreamBytes+1)
@@ -36,11 +42,19 @@ func readResponseStream(body io.Reader) ([]byte, error) {
 			Response    jsontext.Value `json:"response"`
 			OutputIndex *int           `json:"output_index"`
 			Item        jsontext.Value `json:"item"`
+			Delta       jsontext.Value `json:"delta"`
 		}
 		if json.Unmarshal([]byte(payload), &event) != nil || event.Type == "" {
 			return nil, errors.New("invalid LLM response stream")
 		}
+		web.observe(event.Type)
 		switch event.Type {
+		case "response.output_item.added":
+			speech.item(event.OutputIndex, event.Item)
+			return nil, nil
+		case "response.output_text.delta":
+			speech.delta(event.OutputIndex, event.Delta)
+			return nil, nil
 		case "response.output_item.done":
 			var item struct {
 				Type string `json:"type"`
@@ -182,6 +196,8 @@ func chatGPTHTTPError(response *http.Response) error {
 		}
 	}
 	switch response.StatusCode {
+	case http.StatusBadRequest:
+		return errChatGPTBadRequest
 	case http.StatusUnauthorized:
 		return errors.New("ChatGPT authentication rejected; sign in again")
 	case http.StatusForbidden:

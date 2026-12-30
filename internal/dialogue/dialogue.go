@@ -47,9 +47,11 @@ type turn struct {
 	user, answer      string
 	route             string
 	private           bool
+	public            bool
 	homeQuestionUntil time.Time
 }
 type entry struct {
+	question      unfinished
 	turns         []turn
 	replay        []turn
 	replayReady   bool
@@ -61,6 +63,8 @@ type entry struct {
 	pending       bool
 }
 type Snapshot struct {
+	// Public contains only consecutive search-eligible turns at the end.
+	Public         []llm.Message
 	Messages       []llm.Message
 	PrivateHistory bool
 	Route          string
@@ -90,10 +94,17 @@ func (s *Store) expired(e *entry) bool {
 func snapshot(e *entry) Snapshot {
 	var v Snapshot
 	if e != nil {
+		start := 0
 		for _, t := range e.turns {
 			v.Messages = append(v.Messages, llm.Message{Role: "user", Content: t.user}, llm.Message{Role: "assistant", Content: t.answer})
 			v.PrivateHistory = v.PrivateHistory || t.private
 			v.Route = t.route
+			if !t.public || t.private || t.route != "llm" {
+				start = len(v.Messages)
+			}
+		}
+		if !v.PrivateHistory && start < len(v.Messages) {
+			v.Public = v.Messages[start:]
 		}
 	}
 	if len(v.Messages) > 0 && v.Route == "" {
@@ -126,7 +137,11 @@ func (s *Store) Begin(ctx context.Context) (Snapshot, Ticket) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for k, e := range s.entries {
+		if !e.question.until.IsZero() && !s.now().Before(e.question.until) {
+			e.question = unfinished{}
+		}
 		if s.expired(e) {
+			e.question = unfinished{}
 			e.turns = nil
 			e.replay = nil
 			e.replayReady = false
@@ -176,6 +191,14 @@ func (s *Store) Commit(ctx context.Context, ticket Ticket, user, answer string, 
 
 // CommitRoute keeps the handler that owns the next elliptical reply with its history.
 func (s *Store) CommitRoute(ctx context.Context, ticket Ticket, route, user, answer string, private bool) bool {
+	return s.commit(ctx, ticket, route, user, answer, private, false)
+}
+
+func (s *Store) CommitPublic(ctx context.Context, ticket Ticket, user, answer string) bool {
+	return s.commit(ctx, ticket, "llm", user, answer, false, true)
+}
+
+func (s *Store) commit(ctx context.Context, ticket Ticket, route, user, answer string, private, public bool) bool {
 	if s == nil || !s.cfg.Enabled {
 		return ctx.Err() == nil
 	}
@@ -189,6 +212,7 @@ func (s *Store) CommitRoute(ctx context.Context, ticket Ticket, route, user, ans
 		return false
 	}
 	e.pending = false
+	e.question = unfinished{}
 	e.at = s.now()
 	if strings.TrimSpace(answer) == "" {
 		return true
@@ -197,7 +221,7 @@ func (s *Store) CommitRoute(ctx context.Context, ticket Ticket, route, user, ans
 		e.turns = nil
 		return true
 	}
-	completed := turn{user: user, answer: answer, route: route, private: private}
+	completed := turn{user: user, answer: answer, route: route, private: private, public: public}
 	if route == "home" {
 		reply := strings.TrimSpace(answer)
 		if strings.HasSuffix(reply, "?") || strings.HasPrefix(strings.ToLower(reply), "уточните") {

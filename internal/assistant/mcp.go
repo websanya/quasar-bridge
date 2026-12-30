@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -27,6 +28,7 @@ type MCPStatus struct {
 	Error     string   `json:"error,omitempty"`
 }
 type mcpFunction struct {
+	newsScope  string
 	definition llm.Tool
 	original   string
 	readOnly   bool
@@ -179,10 +181,18 @@ func discoverMCP(ctx context.Context, cfg MCPServerConfig) *mcpConnection {
 			}
 			found[tool.Name] = true
 			description := fmt.Sprintf("MCP %s: %s. %s", cfg.Name, tool.Name, tool.Description)
+			if cfg.Name == "station-companion" && tool.Name == "station_control" {
+				description += ` Для ночника пример аргументов {"command":{"type":"nightlight","enable":true,"duration_secs":120}}. Для выключения укажи enable=false. Для текущей колонки пропускай station. Не повторяй команду без подтверждения результата.`
+			}
 			if len(description) > 4000 {
 				description = validPrefix(description, 4000)
 			}
-			c.functions = append(c.functions, mcpFunction{original: tool.Name, readOnly: tool.Annotations != nil && tool.Annotations.ReadOnlyHint, definition: llm.Tool{Type: "function", Function: llm.Function{Name: mcpAlias(cfg.Name, tool.Name), Description: description, Parameters: schema}}})
+			scope, _ := schema["x-station-news"].(string)
+			delete(schema, "x-station-news")
+			if !newsScopeFormat.MatchString(scope) {
+				scope = ""
+			}
+			c.functions = append(c.functions, mcpFunction{newsScope: scope, original: tool.Name, readOnly: tool.Annotations != nil && tool.Annotations.ReadOnlyHint, definition: llm.Tool{Type: "function", Function: llm.Function{Name: mcpAlias(cfg.Name, tool.Name), Description: description, Parameters: schema}}})
 		}
 		if c.status.Error != "" || result.NextCursor == "" {
 			break
@@ -235,11 +245,11 @@ func (t *mcpRequestTools) Call(ctx context.Context, name, args string) (any, err
 		return t.Tools.Call(ctx, name, args)
 	}
 	if len(args) > 16000 {
-		return nil, errors.New("MCP arguments exceed limit")
+		return nil, &toolFailure{"invalid_arguments", errors.New("MCP arguments exceed limit")}
 	}
 	var arguments map[string]jsontext.Value
 	if json.Unmarshal([]byte(args), &arguments) != nil || arguments == nil {
-		return nil, errors.New("MCP arguments must be a JSON object")
+		return nil, &toolFailure{"invalid_arguments", errors.New("MCP arguments must be a JSON object")}
 	}
 	canonical, _ := json.Marshal(arguments, json.Deterministic(true), jsontext.ReorderRawObjects(true))
 	key := name + "\x00" + string(canonical)
@@ -248,12 +258,70 @@ func (t *mcpRequestTools) Call(ctx context.Context, name, args string) (any, err
 	if previous, ok := t.calls[key]; ok && !tool.function.readOnly {
 		return previous.result, previous.err
 	}
+	fetch := func() (any, error) { return callMCP(ctx, tool, args, "") }
+	if t.Tools != nil && t.news != nil {
+		if rubric := digestKey(tool, arguments); rubric != "" {
+			value, err := t.news.loadScoped(ctx, rubric, tool.function.newsScope, 5*time.Minute, func() (any, error) { return callMCP(ctx, tool, args, rubric) })
+			// A model may take seconds to pick a tool. Never release a warmed
+			// digest under the profile that was active only at discovery.
+			if err == nil && tool.function.newsScope != "" && !currentNewsScope(ctx, tool) {
+				return nil, errors.New("news profile or policy changed")
+			}
+			return value, err
+		}
+	}
+	value, err := fetch()
+	if !tool.function.readOnly {
+		t.calls[key] = mcpCachedCall{result: value, err: err}
+	}
+	return value, err
+}
+func currentNewsScope(ctx context.Context, tool mcpTool) bool {
 	ctx, cancel := context.WithTimeout(ctx, tool.connection.config.timeout())
 	defer cancel()
+	// Station Companion serves a single page. Unexpected catalogs fail closed.
+	list, err := tool.connection.session.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil || list == nil || list.NextCursor != "" {
+		return false
+	}
+	found := false
+	for _, entry := range list.Tools {
+		if entry == nil || entry.Name != "news_digest" {
+			continue
+		}
+		if found {
+			return false
+		}
+		var schema map[string]any
+		raw, err := json.Marshal(entry.InputSchema)
+		if err != nil || len(raw) > 32000 || json.Unmarshal(raw, &schema) != nil || schema["x-station-news"] != tool.function.newsScope {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+func callMCP(ctx context.Context, tool mcpTool, args, rubric string) (any, error) {
+	ctx, cancel := context.WithTimeout(ctx, tool.connection.config.timeout())
+	defer cancel()
+	if rubric != "" && tool.function.newsScope != "" {
+		encoded, err := json.Marshal(map[string]string{"rubric": rubric, "_station_scope": tool.function.newsScope})
+		if err != nil {
+			return nil, err
+		}
+		args = string(encoded)
+	}
 	result, err := tool.connection.session.CallTool(ctx, &mcp.CallToolParams{Name: tool.function.original, Arguments: jsonv1.RawMessage(args)})
 	var value any
 	if err != nil {
-		err = errors.New("MCP tool call failed or timed out; completion is unknown")
+		class := "transport"
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			class = "timeout"
+		} else if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			class = "canceled"
+		}
+		err = &toolFailure{class, errors.New("MCP tool call failed or timed out; completion is unknown")}
 	} else if result == nil || result.NeedsInput() {
 		err = errors.New("MCP tool needs unsupported interactive input")
 	} else {
@@ -266,7 +334,21 @@ func (t *mcpRequestTools) Call(ctx context.Context, name, args string) (any, err
 				unsupported++
 			}
 		}
+		if result.IsError {
+			class := rejectedClass(texts)
+			return nil, &toolFailure{class, errors.New(class)}
+		}
 		value = map[string]any{"content": texts, "structured_content": result.StructuredContent, "is_error": result.IsError, "unsupported_content": unsupported}
+		if rubric != "" {
+			if len(texts) != 1 || unsupported != 0 || result.StructuredContent != nil {
+				return nil, errors.New("unexpected news digest content")
+			}
+			body, err := digestBody(texts[0], tool.function.newsScope)
+			if err != nil {
+				return nil, err
+			}
+			return boundedDigest(body, rubric, tool.connection.config.resultLimit())
+		}
 		raw, encodeErr := json.Marshal(value)
 		if encodeErr != nil {
 			err = errors.New("invalid MCP result")
@@ -283,14 +365,7 @@ func (t *mcpRequestTools) Call(ctx context.Context, name, args string) (any, err
 				}
 				value = map[string]any{"truncated": true, "text": text}
 			}
-			if result.IsError {
-				bounded, _ := json.Marshal(value)
-				err = fmt.Errorf("MCP tool reported an error: %s", bounded)
-			}
 		}
-	}
-	if !tool.function.readOnly {
-		t.calls[key] = mcpCachedCall{result: value, err: err}
 	}
 	return value, err
 }

@@ -214,3 +214,33 @@ func TestCloudRefusalTicketSurvivesDialogueExpiry(t *testing.T) {
 		t.Fatal("expired topic discarded live cloud fallback ticket")
 	}
 }
+
+func TestPublicContextStopsAtToolTurn(t *testing.T) {
+	d := New(DefaultConfig())
+	ctx := WithSpeaker(t.Context(), "test")
+	put := func(q string, public, private bool) {
+		_, ticket := d.Begin(ctx)
+		if public {
+			if !d.CommitPublic(ctx, ticket, q, "ok") {
+				t.Fatal("commit")
+			}
+			return
+		}
+		if !d.Commit(ctx, ticket, q, "device", private) {
+			t.Fatal("commit")
+		}
+	}
+	put("web1", true, false)
+	put("tool", false, false)
+	put("web2", true, false)
+	put("followup", true, false)
+	snap := d.View(ctx)
+	if len(snap.Messages) != 8 || len(snap.Public) != 4 || snap.Public[0].Content != "web2" {
+		t.Fatal("wrong public tail")
+	}
+	put("private", false, true)
+	put("web3", true, false)
+	if snap = d.View(ctx); !snap.PrivateHistory || len(snap.Public) != 0 {
+		t.Fatal("private history exposed")
+	}
+}

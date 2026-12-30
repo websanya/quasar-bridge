@@ -70,6 +70,9 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 		if c.SubscriptionModel != nil {
 			request["model"] = c.SubscriptionModel()
 		}
+		if v := voiceTurn(ctx); v != nil && !structured && v.Model != "" {
+			request["model"] = v.Model
+		}
 		request["stream"] = true
 		delete(request, "max_output_tokens")
 	}
@@ -112,11 +115,43 @@ func (c *Client) responses(ctx context.Context, messages []Message, structured b
 	if len(tools) > 0 {
 		request["parallel_tool_calls"] = false
 	}
+	if structured || len(definitions) > 0 {
+		ctx = context.WithValue(ctx, plainSpeechKey{}, false)
+	}
+	if structured {
+		ctx = WithVoice(ctx, nil)
+	}
+	web, public := ctx.Value(webTurnKey{}).(*WebTurn)
+	var lookup map[string]any
+	if public {
+		if !subscription || structured || len(tools) != 0 || HostedToolsDisabled(ctx) {
+			return Message{}, ErrWebNotVerified
+		}
+		lookup = map[string]any{"type": "web_search", "external_web_access": true}
+		if web.quick {
+			lookup["search_context_size"] = "low"
+		}
+		request["tools"] = []any{lookup}
+		request["tool_choice"] = "auto"
+		if web.required {
+			request["tool_choice"] = "required"
+		}
+		ctx = context.WithValue(ctx, plainSpeechKey{}, false)
+	}
 	data, err := c.post(ctx, "/responses", request)
+	if public && web.quick && errors.Is(err, errChatGPTBadRequest) && ctx.Err() == nil {
+		delete(lookup, "search_context_size")
+		web.fallback = true
+		data, err = c.post(ctx, "/responses", request)
+	}
 	if err != nil {
 		return Message{}, err
 	}
-	return parseResponse(data)
+	msg, err := parseResponse(data)
+	if err == nil && public {
+		err = web.verify(ctx, msg)
+	}
+	return msg, err
 }
 
 func parseResponse(data []byte) (Message, error) {
@@ -149,6 +184,7 @@ func parseResponse(data []byte) (Message, error) {
 		var item struct {
 			Type      string `json:"type"`
 			Role      string `json:"role"`
+			Phase     string `json:"phase"`
 			Status    string `json:"status"`
 			CallID    string `json:"call_id"`
 			Name      string `json:"name"`
@@ -162,11 +198,15 @@ func parseResponse(data []byte) (Message, error) {
 			return Message{}, errors.New("invalid LLM response")
 		}
 		switch item.Type {
+		case "web_search_call":
+			message.searchCalls++
+			message.searchAttempted = true
+			message.searchCompleted = message.searchCompleted || item.Status == "completed"
 		case "message":
 			if item.Status != "" && item.Status != "completed" {
 				return Message{}, errors.New("LLM message incomplete")
 			}
-			if item.Role != "assistant" {
+			if item.Role != "assistant" || (item.Phase != "" && item.Phase != "final_answer") {
 				continue
 			}
 			for _, part := range item.Content {
