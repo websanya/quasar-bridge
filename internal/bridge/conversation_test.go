@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/skrashevich/quasar-bridge/internal/journal"
 	common "github.com/skrashevich/quasar-go-genproto/proto/alice/megamind/protos/common"
@@ -33,6 +34,8 @@ func TestConversationTextAndDeliveredResponse(t *testing.T) {
 	msg := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{Header: &header.TEventHeader{MessageId: "private-device-id"}, Event: &client.TClientMessage_TEvent_TextInput{TextInput: &request.TAliceRequestProto{Request: &request.TAliceRequestProto_TRequest{Event: &common.TEvent{Text: new("привет")}}}}}}}
 	log.client(aa(msg))
 	log.route("private-device-id", "llm")
+	log.progress("private-device-id", searchCue)
+	log.measure("private-device-id", "tool", "ring_busy", 37*time.Millisecond)
 	answer := &server.TServerMessage{Message: &server.TServerMessage_Event{Event: &server.TServerMessage_TEvent{Header: &header.TEventHeader{RefMessageId: "private-device-id"}, Event: &server.TServerMessage_TEvent_AliceResponse{AliceResponse: &response.TAliceResponseProto{VoiceResponse: &response.TAliceResponseProto_TVoiceResponse{OutputSpeech: &response.TAliceResponseProto_TVoiceResponse_TOutputSpeech{Text: new("добрый день")}}}}}}}
 	log.server(aa(answer), true)
 	log.client([]byte("secret-raw-audio"))
@@ -45,11 +48,18 @@ func TestConversationTextAndDeliveredResponse(t *testing.T) {
 		t.Fatal("private payload leaked")
 	}
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) != 3 {
+	if len(lines) != 5 {
 		t.Fatalf("events=%d", len(lines))
 	}
 	var e journal.Event
-	if err := json.Unmarshal([]byte(lines[2]), &e); err != nil {
+	var cue, failure journal.Event
+	if err := json.Unmarshal([]byte(lines[2]), &cue); err != nil || cue.Kind != "SpeechCue" || cue.Event != "progress" || !cue.Delivered || cue.Speech != searchCue {
+		t.Fatalf("cue: %+v %v", cue, err)
+	}
+	if err := json.Unmarshal([]byte(lines[3]), &failure); err != nil || failure.Request != cue.Request || failure.DurationMS != 37 || failure.Phase != "tool" || failure.ErrorClass != "ring_busy" {
+		t.Fatalf("failure: %+v %v", failure, err)
+	}
+	if err := json.Unmarshal([]byte(lines[4]), &e); err != nil {
 		t.Fatal(err)
 	}
 	if e.Route != "llm" || !e.Delivered || e.Speech != "добрый день" || e.Request == "" {

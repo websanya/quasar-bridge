@@ -66,6 +66,22 @@ func TestCheckComparesStableVersions(t *testing.T) {
 	}
 }
 
+func TestStationBuildBlocksUpstreamAutoUpdate(t *testing.T) {
+	for _, tag := range []string{"v0.9.0", "v0.9.1", "v1.0.0"} {
+		t.Run(tag, func(t *testing.T) {
+			u := releaseServer(t, tag, http.StatusOK)
+			u.currentVersion = "0.9.0-station"
+			got, err := u.Check(t.Context())
+			if err != nil || got.UpdateAvailable || got.CurrentVersionKnown || got.InstallSupported {
+				t.Fatalf("Check = %+v, %v", got, err)
+			}
+			if result, err := u.Install(t.Context()); err == nil {
+				t.Fatalf("Install = %+v, want error", result)
+			}
+		})
+	}
+}
+
 func TestCheckRejectsUnavailableOrInvalidRelease(t *testing.T) {
 	for _, tc := range []struct {
 		tag    string

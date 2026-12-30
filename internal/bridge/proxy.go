@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"github.com/skrashevich/quasar-bridge/internal/journal"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -72,24 +73,29 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var session Session
 	var trace *conversation
-	downSend := Sender(down.Write)
+	var spotter spotterTrace
+	downSend := Sender(func(ctx context.Context, k websocket.MessageType, data []byte) error {
+		if err := down.Write(ctx, k, data); err != nil {
+			return err
+		}
+		spotter.observe("server", k, data)
+		if trace != nil {
+			trace.server(data, true)
+		}
+		return nil
+	})
 	if p.Journal != nil {
 		trace = newConversation(p.Journal)
 		if p.NewSession != nil {
 			trace.initialRoute = ""
-		}
-		downSend = func(ctx context.Context, k websocket.MessageType, data []byte) error {
-			if err := down.Write(ctx, k, data); err != nil {
-				return err
-			}
-			trace.server(data, true)
-			return nil
 		}
 	}
 	if p.NewSession != nil {
 		session = p.NewSession(ctx, up.Write, downSend)
 		if n, ok := session.(*Native); ok && trace != nil {
 			n.OnRoute = trace.route
+			n.measure = trace.measure
+			n.onProgress = trace.progress
 		}
 	}
 	if p.Subscriptions != nil {
@@ -98,12 +104,30 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if session != nil {
 		defer session.Close()
 	}
+	// Only the client reader writes this. Inspect it after both readers exit:
+	// the peer can close after receiving the last Ack but before downSend
+	// records the successful write. Cancellation must still happen immediately.
+	var clientReadErr error
 	copyMessages := func(dst, src *websocket.Conn, direction string) {
 		defer cancel()
 		for {
 			kind, data, err := src.Read(ctx)
 			if err != nil {
+				if ctx.Err() == nil {
+					if direction == "client" {
+						clientReadErr = err
+					} else {
+						slog.Warn("ws_read_closed", "direction", direction, "error", err)
+					}
+				}
 				return
+			}
+			if direction == "client" {
+				spotter.observe(direction, kind, data)
+			} else {
+				// Count foreign or suppressed directives even if the client
+				// disconnects before downSend can deliver them.
+				spotter.observe("upstream", kind, data)
 			}
 			if trace != nil {
 				if direction == "client" {
@@ -122,6 +146,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					err = session.Server(ctx, kind, data)
 				}
 				if err != nil {
+					if ctx.Err() == nil {
+						slog.Warn("ws_session_error", "direction", direction, "error", err)
+					}
 					return
 				}
 				continue
@@ -139,4 +166,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	wg.Go(func() { copyMessages(up, down, "client") })
 	wg.Go(func() { copyMessages(down, up, "server") })
 	wg.Wait()
+	if clientReadErr != nil {
+		if spotter.complete("client", clientReadErr) {
+			slog.Info("spotter_channel_complete")
+		} else {
+			slog.Warn("ws_read_closed", "direction", "client", "error", clientReadErr)
+		}
+	}
 }

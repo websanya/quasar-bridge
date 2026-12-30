@@ -11,6 +11,7 @@ import (
 // A Station ends playback on Ogg EOS as well as StreamControl.Close, so both
 // must be delayed until the final segment. Never use this for pass-through audio.
 type oggSpeech struct {
+	gain             int16
 	pending          []byte
 	pendingSamples   uint64
 	serial, sequence uint32
@@ -93,7 +94,11 @@ func (o *oggSpeech) feed(b []byte) ([]byte, error) {
 				}
 				if len(o.head) == 0 {
 					o.head = bytes.Clone(packet)
-					out = append(out, o.page(packet, 2, 0)...)
+					if o.gain < 0 {
+						raw := int16(binary.LittleEndian.Uint16(o.head[16:18]))
+						binary.LittleEndian.PutUint16(o.head[16:18], uint16(max(-32768, int(raw)+int(o.gain))))
+					}
+					out = append(out, o.page(o.head, 2, 0)...)
 				} else if packet[9] != o.head[9] || !bytes.Equal(packet[18:], o.head[18:]) {
 					return nil, errors.New("incompatible Opus segments")
 				}

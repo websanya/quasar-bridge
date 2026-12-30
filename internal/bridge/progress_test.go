@@ -42,11 +42,12 @@ func TestSlowLocalRequestUsesDeferredResponses(t *testing.T) {
 	for _, finalStream := range []uint32{72, 88} {
 		for _, omitID := range []bool{false, true} {
 			for _, voice := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%d/omit_id=%v/voice=%v", finalStream, omitID, voice), func(t *testing.T) { testSlowLocalRequest(t, finalStream, omitID, voice, true) })
+				t.Run(fmt.Sprintf("%d/omit_id=%v/voice=%v", finalStream, omitID, voice), func(t *testing.T) { testSlowLocalRequest(t, finalStream, omitID, voice, true, false) })
 			}
 		}
 	}
-	t.Run("listening_disabled", func(t *testing.T) { testSlowLocalRequest(t, 72, false, true, false) })
+	t.Run("listening_disabled", func(t *testing.T) { testSlowLocalRequest(t, 72, false, true, false, false) })
+	t.Run("panel_listening_disabled", func(t *testing.T) { testSlowLocalRequest(t, 72, false, true, false, true) })
 }
 
 type heldSpokenAnswer struct{ release <-chan struct{} }
@@ -104,8 +105,17 @@ func TestDeferredSpokenAnswerListensWithToolsAvailable(t *testing.T) {
 	}
 }
 
-func testSlowLocalRequest(t *testing.T, finalStream uint32, omitID, voice, shouldListen bool) {
+func testSlowLocalRequest(t *testing.T, finalStream uint32, omitID, voice, shouldListen, panel bool) {
 	release := make(chan struct{})
+	engine := delayedLLM(release)
+	if panel {
+		var err error
+		engine.Preferences, err = OpenPreferences(t.TempDir(), shouldListen, "plum")
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine.PreferLLM = true
+	}
 	down := make(chan wire.Frame, 20)
 	up := make(chan wire.Frame, 20)
 	n := NewNative(t.Context(), func(ctx context.Context, k websocket.MessageType, b []byte) error {
@@ -114,9 +124,9 @@ func testSlowLocalRequest(t *testing.T, finalStream uint32, omitID, voice, shoul
 	}, func(ctx context.Context, k websocket.MessageType, b []byte) error {
 		down <- wire.Decode(b, wire.ServerToClient)
 		return nil
-	}, delayedLLM(release))
+	}, engine)
 	defer n.Close()
-	n.ShouldListen = shouldListen
+	n.ShouldListen = shouldListen || engine.Preferences != nil
 	n.ProgressAfter = 5 * time.Millisecond
 	n.ProgressInterval = 10 * time.Millisecond
 	input := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{Header: &header.TEventHeader{MessageId: "slow-request"}, Event: &client.TClientMessage_TEvent_TextInput{TextInput: &request.TAliceRequestProto{Header: &request.TAliceRequestProto_THeader{RequestId: new("application-request")}, Request: &request.TAliceRequestProto_TRequest{Event: &common.TEvent{Text: new("история")}}}}}}}

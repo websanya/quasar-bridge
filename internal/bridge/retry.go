@@ -28,6 +28,10 @@ func isRetryCommand(text string) bool {
 // Native invokes it after its actual sender succeeds, outside the native mutex.
 func (e *Engine) RecordDelivered(ctx context.Context, question, answer string, final, action bool) {
 	ctx, view, ticket := e.dialogue().Start(ctx)
+	if final && action && e.PreferLLM && localThanks(question) && answer == "Пожалуйста!" && view.Route == "llm" {
+		e.dialogue().SkipEmpty(ctx, ticket)
+		return
+	}
 	if dialogue.IsReset(question) {
 		action = true
 	}
